@@ -44,13 +44,22 @@ export const ClientsView: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('All statuses');
   const [hideDemo, setHideDemo] = useState(false);
   const [accountTypeTab, setAccountTypeTab] = useState<'All' | 'Real' | 'Demo'>('All');
+  const [activeDirectoryTab, setActiveDirectoryTab] = useState<'clients' | 'brokers' | 'subBrokers'>('clients');
+  const [downlineBrokers, setDownlineBrokers] = useState<any[]>([]);
+  const [downlineSubBrokers, setDownlineSubBrokers] = useState<any[]>([]);
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
 
+  const userRoleLower = String(currentUser?.role || '').toLowerCase();
+  const isMasterOrSuper = userRoleLower === 'master' || userRoleLower === 'master_admin' || userRoleLower === 'super_admin';
+  const isBrokerRole = userRoleLower === 'broker_admin' || userRoleLower === 'broker';
+  const showBrokersTab = isMasterOrSuper;
+  const showSubBrokersTab = isMasterOrSuper || isBrokerRole;
+
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, statusFilter, hideDemo, accountTypeTab]);
+  }, [searchQuery, statusFilter, hideDemo, accountTypeTab, activeDirectoryTab]);
 
   useEffect(() => {
     let isMounted = true;
@@ -58,11 +67,24 @@ export const ClientsView: React.FC = () => {
       if (clients.length === 0) {
         setLoading(true);
       }
-      api.getClients({ q: searchQuery, status: statusFilter, hideDemo: hideDemo || accountTypeTab === 'Real' })
-        .then((data) => {
+      const clientsPromise = api.getClients({
+        q: searchQuery,
+        status: statusFilter,
+        hideDemo: hideDemo || accountTypeTab === 'Real',
+      });
+      const downlinePromise = (isMasterOrSuper || isBrokerRole)
+        ? api.getHierarchyDownline().catch(() => null)
+        : Promise.resolve(null);
+
+      Promise.all([clientsPromise, downlinePromise])
+        .then(([data, downline]) => {
           if (!isMounted) return;
           if (Array.isArray(data)) {
             setClients(data);
+          }
+          if (downline) {
+            if (Array.isArray(downline.brokers)) setDownlineBrokers(downline.brokers);
+            if (Array.isArray(downline.subBrokers)) setDownlineSubBrokers(downline.subBrokers);
           }
         })
         .catch((err) => console.error('Failed to load clients:', err))
@@ -77,7 +99,7 @@ export const ClientsView: React.FC = () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [searchQuery, statusFilter, hideDemo, accountTypeTab, refreshTrigger]);
+  }, [searchQuery, statusFilter, hideDemo, accountTypeTab, refreshTrigger, isMasterOrSuper, isBrokerRole]);
 
   // Recalculate client live P&L and available margin when live MTM deltas arrive
   useEffect(() => {
@@ -122,6 +144,20 @@ export const ClientsView: React.FC = () => {
   const inactivePercent = totalClients > 0 ? ((inactiveCount / totalClients) * 100).toFixed(1) : '0';
   const newTodayCount = clients.filter(c => matchesDateFilter(c.createdDate, 'Today')).length;
   const paginatedClients = filteredClients.slice((page - 1) * pageSize, page * pageSize);
+
+  const filteredPartners = (activeDirectoryTab === 'brokers' ? downlineBrokers : downlineSubBrokers).filter((p) => {
+    if (statusFilter !== 'All statuses' && String(p.status || '').toLowerCase() !== statusFilter.toLowerCase()) {
+      return false;
+    }
+    if (!searchQuery.trim()) return true;
+    const q = searchQuery.toLowerCase();
+    return (
+      String(p.name || '').toLowerCase().includes(q) ||
+      String(p.id || '').toLowerCase().includes(q) ||
+      String(p.email || '').toLowerCase().includes(q) ||
+      String(p.phone || '').toLowerCase().includes(q)
+    );
+  });
 
   const cellPad = isCompactMode ? 'px-2.5 py-1.5' : 'px-3 py-3';
   const headPad = isCompactMode ? 'px-2.5 py-2' : 'px-3 py-3';
@@ -229,6 +265,144 @@ export const ClientsView: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Role-aware Downline Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center bg-[#131b2e] border border-[#1e2a42] rounded-lg p-1 text-xs gap-1">
+          <button
+            type="button"
+            onClick={() => setActiveDirectoryTab('clients')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center gap-2 ${
+              activeDirectoryTab === 'clients'
+                ? 'bg-indigo-600 text-white font-semibold shadow-sm'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+            }`}
+          >
+            <span>Clients</span>
+            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+              activeDirectoryTab === 'clients' ? 'bg-indigo-500/50 text-white' : 'bg-slate-800 text-slate-300'
+            }`}>
+              {totalClients}
+            </span>
+          </button>
+
+          {showBrokersTab && (
+            <button
+              type="button"
+              onClick={() => setActiveDirectoryTab('brokers')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center gap-2 ${
+                activeDirectoryTab === 'brokers'
+                  ? 'bg-indigo-600 text-white font-semibold shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <span>Brokers</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                activeDirectoryTab === 'brokers' ? 'bg-indigo-500/50 text-white' : 'bg-slate-800 text-slate-300'
+              }`}>
+                {downlineBrokers.length}
+              </span>
+            </button>
+          )}
+
+          {showSubBrokersTab && (
+            <button
+              type="button"
+              onClick={() => setActiveDirectoryTab('subBrokers')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center gap-2 ${
+                activeDirectoryTab === 'subBrokers'
+                  ? 'bg-indigo-600 text-white font-semibold shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <span>Sub-Brokers</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                activeDirectoryTab === 'subBrokers' ? 'bg-indigo-500/50 text-white' : 'bg-slate-800 text-slate-300'
+              }`}>
+                {downlineSubBrokers.length}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {activeDirectoryTab !== 'clients' ? (
+        <div className="p-5 rounded-xl bg-[#111827] border border-[#1e293b] space-y-4 shadow-sm">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-2 border-b border-slate-800">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                {activeDirectoryTab === 'brokers' ? 'Assigned Brokers' : 'Assigned Sub-Brokers'}
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                {filteredPartners.length} matching {activeDirectoryTab === 'brokers' ? 'broker' : 'sub-broker'} records
+              </p>
+            </div>
+            <div className="relative flex-1 max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search name, ID, email, or phone..."
+                className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-[#131b2e] border border-[#1e2a42] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-800">
+            <table className="w-full min-w-[820px] text-xs text-left">
+              <thead className="bg-[#141d30] text-slate-400 uppercase font-bold text-[10px] tracking-wider border-b border-slate-800">
+                <tr>
+                  <th className={headPad}>Name</th>
+                  <th className={headPad}>ID</th>
+                  <th className={headPad}>Email</th>
+                  <th className={headPad}>Phone</th>
+                  <th className={`${headPad} text-right`}>Commission %</th>
+                  <th className={`${headPad} text-center`}>Status</th>
+                  <th className={`${headPad} text-right`}>Client Count</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 bg-slate-900/60 font-mono">
+                {filteredPartners.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-12 text-center text-slate-400 font-sans">
+                      <div className="flex flex-col items-center justify-center gap-2">
+                        <Users className="w-8 h-8 text-slate-600 stroke-[1.5]" />
+                        <span className="text-xs font-medium text-slate-300">
+                          No {activeDirectoryTab === 'brokers' ? 'brokers' : 'sub-brokers'} assigned
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ) : filteredPartners.map((partner) => (
+                  <tr key={partner.id} className="hover:bg-slate-800/60 transition-colors">
+                    <td className={`${cellPad} font-sans font-semibold text-slate-200`}>{partner.name}</td>
+                    <td className={`${cellPad} font-bold text-white`}>{partner.id}</td>
+                    <td className={`${cellPad} font-sans text-slate-300`}>{partner.email || '—'}</td>
+                    <td className={`${cellPad} text-slate-300`}>{partner.phone ? formatIndianPhone(partner.phone) : '—'}</td>
+                    <td className={`${cellPad} text-right text-indigo-400 font-semibold`}>
+                      {Number(partner.commissionShare || 0).toFixed(1)}%
+                    </td>
+                    <td className={`${cellPad} text-center font-sans`}>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        String(partner.status || '').toUpperCase() === 'ACTIVE'
+                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-400 border border-slate-700'
+                      }`}>
+                        {String(partner.status || 'ACTIVE').toUpperCase()}
+                      </span>
+                    </td>
+                    <td className={`${cellPad} text-right font-bold text-white`}>
+                      {Number(partner.clientsCount || 0).toLocaleString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <>
 
       {/* KPI Cards Row (4 cards from Page 4 Design) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -563,6 +737,8 @@ export const ClientsView: React.FC = () => {
           </div>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

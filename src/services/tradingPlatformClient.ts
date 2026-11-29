@@ -404,89 +404,129 @@ export class TradingPlatformClient extends EventEmitter {
   }
 
   /**
+   * Authoritative S2S Full Downline (brokers, subBrokers, clients) from Admin-Dashbord
+   * Calls /api/internal/v1/hierarchy/downline and falls back to /api/internal/v1/hierarchy/clients.
+   * Cached for 3s with a 10s timeout.
+   */
+  public async fetchScopedDownlineFromAdmin(user: any): Promise<{
+    success: boolean;
+    brokers: any[];
+    subBrokers: any[];
+    clients: any[];
+  }> {
+    if (!user) return { success: false, brokers: [], subBrokers: [], clients: [] };
+    const roleStr = String(user.role || '').toLowerCase();
+    const userId = user.sub || user.id;
+    const email = user.email;
+    const name = user.name;
+    const mId = user.masterId || user.master_id || (roleStr.includes('master') ? userId : undefined);
+    const bId = user.brokerId || user.broker_id || ((roleStr.includes('broker') && !roleStr.includes('sub')) ? userId : undefined);
+    const sId = user.subBrokerId || user.sub_broker_id || (roleStr.includes('sub') ? userId : undefined);
+    const uTenant = this.resolveOutboundTenantId(user.tenantId || user.tenant_id);
+
+    const cacheKey = `admin_downline:${uTenant}:${roleStr}:${userId || ''}:${email || ''}:${mId || ''}:${bId || ''}:${sId || ''}`;
+    const cached = this.getCached<{ brokers: any[]; subBrokers: any[]; clients: any[] }>(cacheKey, 3000);
+    if (cached) {
+      return { success: true, ...cached };
+    }
+
+    const queryParams = new URLSearchParams();
+    if (user.role) queryParams.set('role', String(user.role));
+    if (userId) queryParams.set('userId', String(userId));
+    if (email) queryParams.set('email', String(email));
+    if (name) queryParams.set('name', String(name));
+
+    if (roleStr.includes('master')) {
+      if (mId) queryParams.set('masterId', String(mId));
+      if (name || (user as any).masterName) queryParams.set('masterName', String(name || (user as any).masterName));
+    } else if (roleStr.includes('broker') && !roleStr.includes('sub')) {
+      if (bId) queryParams.set('brokerId', String(bId));
+      if (name || (user as any).brokerName) queryParams.set('brokerName', String(name || (user as any).brokerName));
+    } else if (roleStr.includes('sub')) {
+      if (sId) queryParams.set('subBrokerId', String(sId));
+      if (name || (user as any).subBrokerName) queryParams.set('subBrokerName', String(name || (user as any).subBrokerName));
+    } else if (roleStr.includes('client') || roleStr.includes('trader')) {
+      const cId = user.clientId || user.client_id || userId;
+      if (cId) queryParams.set('clientId', String(cId));
+    }
+    if (uTenant && uTenant !== 'ALL' && uTenant !== 'ALL_TENANTS') {
+      queryParams.set('tenantId', uTenant);
+    }
+
+    const qs = queryParams.toString();
+    const effectiveSecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || this.secret || 'vertex-internal-s2s-secret';
+
+    const callAdminHierarchyPath = async (basePath: string): Promise<any | null> => {
+      await this.syncClockOffset().catch(() => {});
+      const pullPath = `${basePath}${qs ? `?${qs}` : ''}`;
+      const timestamp = (Date.now() + this.clockOffsetMs).toString();
+      const nonce = crypto.randomUUID();
+      const sigPayload = `${timestamp}.GET.${basePath}.`;
+      const signature = crypto.createHmac('sha256', effectiveSecret).update(sigPayload).digest('hex');
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await fetch(`${this.adminPanelUrl}${pullPath}`, {
+          method: 'GET',
+          headers: {
+            'accept': 'application/json',
+            'x-s2s-signature': signature,
+            'x-internal-signature': signature,
+            'x-internal-secret': effectiveSecret,
+            'x-internal-timestamp': timestamp,
+            'x-timestamp': timestamp,
+            'x-internal-nonce': nonce,
+            'x-tenant-id': uTenant,
+          },
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          return await res.json().catch(() => null);
+        }
+      } catch (err: any) {
+        console.warn(`[fetchScopedDownlineFromAdmin] ${basePath} notice:`, err?.message || err);
+      } finally {
+        clearTimeout(timer);
+      }
+      return null;
+    };
+
+    // Primary: /api/internal/v1/hierarchy/downline; Fallback: /api/internal/v1/hierarchy/clients
+    const downlineData = await callAdminHierarchyPath('/api/internal/v1/hierarchy/downline');
+    if (downlineData && (Array.isArray(downlineData.clients) || Array.isArray(downlineData.brokers) || Array.isArray(downlineData.subBrokers))) {
+      const result = {
+        brokers: Array.isArray(downlineData.brokers) ? downlineData.brokers : [],
+        subBrokers: Array.isArray(downlineData.subBrokers) ? downlineData.subBrokers : [],
+        clients: Array.isArray(downlineData.clients) ? downlineData.clients : [],
+      };
+      this.setCache(cacheKey, result);
+      return { success: true, ...result };
+    }
+
+    const clientsData = await callAdminHierarchyPath('/api/internal/v1/hierarchy/clients');
+    if (clientsData) {
+      const rawList = Array.isArray(clientsData?.clients) ? clientsData.clients : (Array.isArray(clientsData) ? clientsData : []);
+      const result = { brokers: [], subBrokers: [], clients: rawList };
+      this.setCache(cacheKey, result);
+      return { success: true, ...result };
+    }
+
+    const fallback = this.getLastSuccessful<{ brokers: any[]; subBrokers: any[]; clients: any[] }>(cacheKey);
+    if (fallback) {
+      return { success: true, ...fallback };
+    }
+    return { success: false, brokers: [], subBrokers: [], clients: [] };
+  }
+
+  /**
    * Authoritative S2S Scoped Clients from Admin-Dashbord for a specific partner/user
+   * Uses /api/internal/v1/hierarchy/downline (falling back to /api/internal/v1/hierarchy/clients).
    * Cached for 3s with a 10s timeout.
    */
   public async fetchScopedClientsFromAdmin(user: any): Promise<{ success: boolean; clients: any[] }> {
-    if (!user) return { success: false, clients: [] };
-    const roleStr = String(user.role || '').toLowerCase();
-    const mId = user.masterId || user.master_id || (roleStr.includes('master') ? (user.sub || user.id) : undefined);
-    const mName = user.name || (user as any).masterName || (user as any).master_name;
-    const bId = user.brokerId || user.broker_id || ((roleStr.includes('broker') && !roleStr.includes('sub')) ? (user.sub || user.id) : undefined);
-    const sId = user.subBrokerId || user.sub_broker_id || (roleStr.includes('sub') ? (user.sub || user.id) : undefined);
-    const uTenant = this.resolveOutboundTenantId(user.tenantId || user.tenant_id);
-
-    const cacheKey = `admin_hierarchy:${uTenant}:${roleStr}:${mId || ''}:${bId || ''}:${sId || ''}:${mName || ''}`;
-    const cached = this.getCached<any[]>(cacheKey, 3000);
-    if (cached) {
-      return { success: true, clients: cached };
-    }
-
-    try {
-      await this.syncClockOffset().catch(() => {});
-      const queryParams = new URLSearchParams();
-      if (roleStr.includes('master')) {
-        if (mId) queryParams.set('masterId', String(mId));
-        if (mName) queryParams.set('masterName', String(mName));
-      } else if (roleStr.includes('broker') && !roleStr.includes('sub')) {
-        if (bId) queryParams.set('brokerId', String(bId));
-        if (user.name) queryParams.set('brokerName', String(user.name));
-      } else if (roleStr.includes('sub')) {
-        if (sId) queryParams.set('subBrokerId', String(sId));
-      } else if (roleStr.includes('client') || roleStr.includes('trader')) {
-        const cId = user.clientId || user.client_id || user.sub || user.id;
-        if (cId) queryParams.set('clientId', String(cId));
-      }
-      if (uTenant && uTenant !== 'ALL' && uTenant !== 'ALL_TENANTS') {
-        queryParams.set('tenantId', uTenant);
-      }
-
-      const qs = queryParams.toString();
-      const pullPath = `/api/internal/v1/hierarchy/clients${qs ? `?${qs}` : ''}`;
-      const pathWithoutQuery = '/api/internal/v1/hierarchy/clients';
-      const timestamp = (Date.now() + this.clockOffsetMs).toString();
-      const nonce = crypto.randomUUID();
-      const effectiveSecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || this.secret || 'vertex-internal-s2s-secret';
-      const sigPayload = `${timestamp}.GET.${pathWithoutQuery}.`;
-      const signature = crypto.createHmac('sha256', effectiveSecret).update(sigPayload).digest('hex');
-
-      const url = `${this.adminPanelUrl}${pullPath}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
-
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: {
-          'accept': 'application/json',
-          'x-s2s-signature': signature,
-          'x-internal-signature': signature,
-          'x-internal-secret': effectiveSecret,
-          'x-internal-timestamp': timestamp,
-          'x-timestamp': timestamp,
-          'x-internal-nonce': nonce,
-          'x-tenant-id': uTenant,
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.ok) {
-        const data: any = await res.json().catch(() => ({}));
-        const rawList = Array.isArray(data?.clients) ? data.clients : (Array.isArray(data) ? data : []);
-        if (rawList.length > 0) {
-          this.setCache(cacheKey, rawList);
-          return { success: true, clients: rawList };
-        }
-      }
-    } catch (err: any) {
-      console.warn('[fetchScopedClientsFromAdmin] Notice:', err?.message || err);
-    }
-
-    const fallback = this.getLastSuccessful<any[]>(cacheKey);
-    if (fallback && fallback.length > 0) {
-      return { success: true, clients: fallback };
-    }
-    return { success: false, clients: [] };
+    const downline = await this.fetchScopedDownlineFromAdmin(user);
+    return { success: downline.success, clients: downline.clients };
   }
 
   /**

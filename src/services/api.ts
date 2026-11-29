@@ -402,6 +402,19 @@ export const api = {
   },
 
   // Brokers & Hierarchy Nodes
+  async getHierarchyDownline(): Promise<{ brokers: any[]; subBrokers: any[]; clients: Client[] }> {
+    const res = await authenticatedFetch('/api/hierarchy/downline');
+    if (!res.ok) {
+      throw new Error(`Failed to fetch hierarchy downline: ${res.statusText}`);
+    }
+    const data = await res.json();
+    return {
+      brokers: Array.isArray(data?.brokers) ? data.brokers : [],
+      subBrokers: Array.isArray(data?.subBrokers) ? data.subBrokers : [],
+      clients: normalizeClients(data),
+    };
+  },
+
   async getBrokers(): Promise<any[]> {
     const res = await authenticatedFetch('/api/brokers');
     const data = await res.json();

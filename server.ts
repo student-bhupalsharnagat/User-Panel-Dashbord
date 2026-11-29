@@ -113,8 +113,11 @@ export interface TokenPayload {
   role: UserRole;
   roleTitle: string;
   brokerId: string;
+  brokerName?: string;
   subBrokerId?: string;
+  subBrokerName?: string;
   masterId?: string;
+  masterName?: string;
   clientId?: string;
   client_id?: string;
   broker_id?: string;
@@ -130,7 +133,7 @@ export interface TokenPayload {
 }
 
 export function createSignedToken(payload: Omit<TokenPayload, 'exp'>, expiresInMs = 86400000): string {
-  const brokerId = payload.brokerId || payload.broker_id || 'BRK-ROHAN-01';
+  const brokerId = payload.brokerId !== undefined ? payload.brokerId : (payload.broker_id || '');
   const subBrokerId = payload.subBrokerId || payload.sub_broker_id;
   const masterId = payload.masterId || payload.master_id;
   const clientId = payload.clientId || payload.client_id;
@@ -1421,7 +1424,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         lastActive: rc.lastActive || 'Just now',
         riskLimit: parseFloat(rc.riskLimit ?? '500000'),
         isLive: true,
-      });
+        ...(rc._authoritativeAdmin ? { _authoritativeAdmin: true } : {}),
+      } as any);
     }
   }
 
@@ -1485,20 +1489,23 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         match.phone = item.phone;
       }
 
-      // If local client was explicitly created with 0 or a specific balance, preserve it
       // Authoritative live balance & trading data from Trading Platform:
-      // Always treat Trading Platform's live balance as the single source of truth!
-      const hasLiveBal = item.ledgerBalance !== undefined && item.ledgerBalance !== null && !isNaN(Number(item.ledgerBalance));
+      // Preserve live balance when incoming item is a 0-balance Admin record and match already has live balance
+      const isAuthoritativeAdmin = Boolean((item as any)._authoritativeAdmin);
+      const rawBal = item.ledgerBalance;
+      const hasLiveBal = rawBal !== undefined && rawBal !== null && !isNaN(Number(rawBal)) &&
+        (!isAuthoritativeAdmin || Number(rawBal) > 0 || !match.isLive);
       if (hasLiveBal) {
-        match.ledgerBalance = Number(item.ledgerBalance);
-        match.balance = Number(item.ledgerBalance);
-        match.peakLedger = Math.max(match.peakLedger || 0, Number(item.ledgerBalance));
+        match.ledgerBalance = Number(rawBal);
+        match.balance = Number(rawBal);
+        match.peakLedger = Math.max(match.peakLedger || 0, Number(rawBal));
       }
-      const hasLiveEquity = item.marginAvailable !== undefined && item.marginAvailable !== null && !isNaN(Number(item.marginAvailable));
+      const hasLiveEquity = item.marginAvailable !== undefined && item.marginAvailable !== null && !isNaN(Number(item.marginAvailable)) &&
+        (!isAuthoritativeAdmin || Number(item.marginAvailable) > 0 || !match.isLive);
       if (hasLiveEquity) {
         match.marginAvailable = Number(item.marginAvailable);
       } else if (hasLiveBal) {
-        match.marginAvailable = Number(item.ledgerBalance) + (match.openPnL || 0) - (match.marginUsed || 0);
+        match.marginAvailable = Number(rawBal) + (match.openPnL || 0) - (match.marginUsed || 0);
       }
       if (item.openPnL !== undefined && item.openPnL !== 0) {
         match.openPnL = item.openPnL;
@@ -1507,38 +1514,38 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         match.marginUsed = item.marginUsed;
       }
 
-      // Update hierarchy assignments when incoming client has authoritative assignments
-      if (item.masterId) match.masterId = item.masterId;
-      if (item.masterName || (item as any).master_name) (match as any).masterName = item.masterName || (item as any).master_name;
-      if (item.brokerId) match.brokerId = item.brokerId;
-      if (item.brokerName || (item as any).broker_name) match.brokerName = item.brokerName || (item as any).broker_name;
-      if (item.subBrokerId) match.subBrokerId = item.subBrokerId;
-      if (item.subBrokerName || (item as any).sub_broker_name) (match as any).subBrokerName = item.subBrokerName || (item as any).sub_broker_name;
+      // Hierarchy source of truth: Admin records overwrite hierarchy fields; non-Admin only fills missing fields
+      if (isAuthoritativeAdmin) {
+        if (item.masterId) match.masterId = item.masterId;
+        if (item.masterName || (item as any).master_name) (match as any).masterName = item.masterName || (item as any).master_name;
+        if (item.brokerId) match.brokerId = item.brokerId;
+        if (item.brokerName || (item as any).broker_name) match.brokerName = item.brokerName || (item as any).broker_name;
+        if (item.subBrokerId !== undefined) match.subBrokerId = item.subBrokerId;
+        if (item.subBrokerName || (item as any).sub_broker_name) (match as any).subBrokerName = item.subBrokerName || (item as any).sub_broker_name;
+      } else {
+        if (!match.masterId && item.masterId) match.masterId = item.masterId;
+        if (!(match as any).masterName && (item.masterName || (item as any).master_name)) (match as any).masterName = item.masterName || (item as any).master_name;
+        if (!match.brokerId && item.brokerId) match.brokerId = item.brokerId;
+        if (!match.brokerName && (item.brokerName || (item as any).broker_name)) match.brokerName = item.brokerName || (item as any).broker_name;
+        if (!match.subBrokerId && item.subBrokerId) match.subBrokerId = item.subBrokerId;
+        if (!(match as any).subBrokerName && (item.subBrokerName || (item as any).sub_broker_name)) (match as any).subBrokerName = item.subBrokerName || (item as any).sub_broker_name;
+      }
 
-      // Keep persistentLocalClients in sync with authoritative live balance
+      // Keep persistentLocalClients in sync with authoritative live balance (never clobber live balance with stale 0)
       const localMatch = persistentLocalClients.get(match.id) ||
         persistentLocalClients.get(item.id) ||
         Array.from(persistentLocalClients.values()).find(lc =>
           (lc.email && match.email && lc.email.toLowerCase() === match.email.toLowerCase()) ||
           (lc.email && item.email && lc.email.toLowerCase() === item.email.toLowerCase())
         );
-      if (localMatch) {
+      if (localMatch && hasLiveBal) {
+        localMatch.ledgerBalance = Number(rawBal);
+        localMatch.peakLedger = Math.max(localMatch.peakLedger || 0, Number(rawBal));
+        if (hasLiveEquity) localMatch.marginAvailable = Number(item.marginAvailable);
+      } else if (localMatch && !match.isLive) {
         match.ledgerBalance = localMatch.ledgerBalance;
         match.peakLedger = localMatch.peakLedger;
         match.marginAvailable = localMatch.marginAvailable;
-      } else if (item.ledgerBalance > match.ledgerBalance) {
-        match.ledgerBalance = item.ledgerBalance;
-      }
-
-      if (localMatch && hasLiveBal) {
-        localMatch.ledgerBalance = Number(item.ledgerBalance);
-        localMatch.peakLedger = Math.max(localMatch.peakLedger || 0, Number(item.ledgerBalance));
-        if (hasLiveEquity) localMatch.marginAvailable = Number(item.marginAvailable);
-      }
-      if (localMatch) {
-        match.marginAvailable = localMatch.marginAvailable;
-      } else if (item.marginAvailable > match.marginAvailable) {
-        match.marginAvailable = item.marginAvailable;
       }
       if (item.openPnL !== 0) {
         match.openPnL = item.openPnL;
@@ -1558,7 +1565,15 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       }
     }
 
-    return canonicalClients.filter(c => !isDummyRecord(c));
+    return canonicalClients
+      .filter(c => !isDummyRecord(c))
+      .map(c => {
+        if ('_authoritativeAdmin' in (c as any)) {
+          const { _authoritativeAdmin, ...clean } = c as any;
+          return clean as Client;
+        }
+        return c;
+      });
   }
 
   export async function syncAuthoritativeData(requestedTenantId?: string, force = false) {
@@ -1919,19 +1934,169 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
   }
 
   /**
-   * Helper: Pull Authoritative Scoped Hierarchy Clients from Admin-Dashbord
+   * Helper: Pull Authoritative Scoped Downline ({ brokers, subBrokers, clients }) from Admin-Dashbord
    * Cached for 3s with a 10s timeout to never stall UI requests.
    */
-  async function fetchScopedClientsFromAdmin(user: any): Promise<Client[]> {
+  async function fetchScopedDownlineFromAdmin(user: any): Promise<{ brokers: any[]; subBrokers: any[]; clients: any[] }> {
     try {
-      const res = await tradingPlatformClient.fetchScopedClientsFromAdmin(user);
-      if (res.success && Array.isArray(res.clients) && res.clients.length > 0) {
-        return res.clients;
+      const res = await tradingPlatformClient.fetchScopedDownlineFromAdmin(user);
+      if (res.success) {
+        return {
+          brokers: Array.isArray(res.brokers) ? res.brokers : [],
+          subBrokers: Array.isArray(res.subBrokers) ? res.subBrokers : [],
+          clients: Array.isArray(res.clients) ? res.clients : [],
+        };
       }
     } catch (err: any) {
-      console.warn('[fetchScopedClientsFromAdmin] Notice:', err?.message || err);
+      console.warn('[fetchScopedDownlineFromAdmin] Notice:', err?.message || err);
     }
-    return [];
+    return { brokers: [], subBrokers: [], clients: [] };
+  }
+
+  /**
+   * Helper: Pull Authoritative Scoped Hierarchy Clients from Admin-Dashbord
+   */
+  async function fetchScopedClientsFromAdmin(user: any): Promise<Client[]> {
+    const downline = await fetchScopedDownlineFromAdmin(user);
+    return downline.clients;
+  }
+
+  function buildClientKeySet(list: any[]): Set<string> {
+    const keys = new Set<string>();
+    for (const item of list || []) {
+      if (!item) continue;
+      for (const candidate of [item.id, item.userId, item.user_id, item.clientCode, item.client_code, item.email]) {
+        if (candidate) keys.add(String(candidate).trim().toLowerCase());
+      }
+    }
+    return keys;
+  }
+
+  function isClientInKeySet(c: any, keys: Set<string>): boolean {
+    if (!c || keys.size === 0) return false;
+    for (const candidate of [c.id, c.userId, c.clientCode, c.email]) {
+      if (candidate && keys.has(String(candidate).trim().toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  function filterClientsTrustingAdmin(allClients: Client[], user: TokenPayload, adminClients: any[]): Client[] {
+    const clean = allClients.filter(c => !isDummyRecord(c));
+    if (user.role === 'super_admin') {
+      return filterByHierarchy(clean, user);
+    }
+    const adminKeys = buildClientKeySet(adminClients);
+    if (adminKeys.size === 0) {
+      return filterByHierarchy(clean, user);
+    }
+    // Trust Admin-Dashbord canonical downline: never drop clients returned by Admin-Dashbord for this partner
+    return clean.filter(c => isClientInKeySet(c, adminKeys) || filterByHierarchy([c], user).length > 0);
+  }
+
+  function enrichClientsWithLiveMtm(targetClients: Client[]): Client[] {
+    const openPos = positions.filter(p => p.netQty !== 0 && !isDummyRecord(p));
+    const pnlByClient = new Map<string, { pnl: number; margin: number }>();
+    for (const p of openPos) {
+      const livePrice = liveLtpLookup(p.instrument);
+      const curPrice = livePrice > 0 ? livePrice : p.currentPrice;
+      const isBuy = p.netQty > 0;
+      const pnl = (curPrice > 0 && p.avgPrice > 0)
+        ? (isBuy ? (curPrice - p.avgPrice) * p.netQty : (p.avgPrice - curPrice) * Math.abs(p.netQty))
+        : (p.unrealisedPnL || 0);
+      const mUsed = p.marginUsed || 0;
+      const keys = [p.clientId, p.clientName].filter(Boolean);
+      for (const k of keys) {
+        const cur = pnlByClient.get(k.toLowerCase()) || { pnl: 0, margin: 0 };
+        cur.pnl += pnl;
+        cur.margin += mUsed;
+        pnlByClient.set(k.toLowerCase(), cur);
+      }
+    }
+
+    targetClients.forEach(c => {
+      const m = pnlByClient.get(c.id.toLowerCase()) ||
+        (c.userId ? pnlByClient.get(c.userId.toLowerCase()) : null) ||
+        pnlByClient.get(c.name.toLowerCase()) ||
+        (c.clientCode ? pnlByClient.get(c.clientCode.toLowerCase()) : null);
+      if (m) {
+        c.openPnL = Number(m.pnl.toFixed(2));
+        c.marginUsed = Number(m.margin.toFixed(2));
+      }
+      c.balance = c.ledgerBalance;
+      c.marginAvailable = Number(((c.ledgerBalance || 0) + (c.openPnL || 0) - (c.marginUsed || 0)).toFixed(2));
+    });
+    return targetClients;
+  }
+
+  /**
+   * Shared S2S Credential Lookup helper against Admin-Dashbord
+   */
+  async function lookupCredentialFromAdmin(
+    identifier: string,
+    emailLower?: string,
+    phoneDigits?: string,
+    timeoutMs = 15000
+  ): Promise<any | null> {
+    const adminUrl = (ADMIN_PANEL_URL || CENTRAL_ADMIN_URL || 'https://admin-dashbord-wxcq.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
+    const lookupPath = '/api/internal/v1/auth/lookup-credential';
+    const timestamp = Date.now().toString();
+    const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const lookupPayload = JSON.stringify({
+      identifier,
+      email: emailLower || identifier.toLowerCase(),
+      phone: phoneDigits || '',
+    });
+
+    const primarySecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || INTERNAL_API_SECRET || 'vertex-internal-s2s-secret';
+    const lookupSecrets = Array.from(new Set([
+      primarySecret,
+      'vertex-internal-s2s-secret',
+      'nextrade-internal-hmac-secret-2026',
+      process.env.CENTRAL_ADMIN_INTERNAL_SECRET,
+    ].filter(Boolean))) as string[];
+
+    for (const secret of lookupSecrets) {
+      try {
+        const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${lookupPayload}`).digest('hex');
+        const signatureMethod = crypto.createHmac('sha256', secret).update(`${timestamp}.POST.${lookupPath}.${lookupPayload}`).digest('hex');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const lRes = await fetch(`${adminUrl}${lookupPath}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-internal-signature': signature,
+            'x-s2s-signature': signature,
+            'x-signature-sha256': signatureMethod,
+            'x-internal-secret': secret,
+            'x-internal-timestamp': timestamp,
+            'x-timestamp': timestamp,
+            'x-internal-nonce': nonce,
+            'x-nonce': nonce,
+            'x-tenant-id': DEFAULT_TENANT_ID,
+          },
+          body: lookupPayload,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (!lRes.ok) {
+          const errText = await lRes.text().catch(() => '');
+          console.warn(`[JIT Credential Lookup] Central Admin lookup non-200 for "${identifier}" (${adminUrl}): HTTP ${lRes.status} - ${errText}`);
+          if (lRes.status === 401 || lRes.status === 403) {
+            continue;
+          }
+          break;
+        }
+
+        const lData = await lRes.json().catch(() => ({}));
+        const u = (lData?.found && lData?.user) ? lData.user : (lData?.user || (lData?.email || lData?.passwordHash ? lData : null));
+        if (u) return u;
+      } catch (jitErr: any) {
+        console.warn('[UserPanel Login] Central Admin JIT lookup notice:', jitErr?.message || jitErr);
+      }
+    }
+    return null;
   }
 
   // Background initial probe and sync
@@ -2338,16 +2503,24 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     return items;
   }
 
-  function calculateAuthoritativeMetrics(userRole: string, brokerId: string, clientId?: string, user?: TokenPayload) {
+  function calculateAuthoritativeMetrics(userRole: string, brokerId: string, clientId?: string, user?: TokenPayload, authoritativeAdminClients?: any[]) {
     const realClients = clients.filter(c => !isDummyRecord(c));
     const realPositions = positions.filter(p => !isDummyRecord(p));
     const realOrders = orders.filter(o => !isDummyRecord(o));
     const realFunds = fundTransactions.filter(f => !isDummyRecord(f));
 
-    let filteredClients = user ? filterByHierarchy(realClients, user) : realClients;
-    let filteredPositions = user ? filterByHierarchy(realPositions, user) : realPositions;
-    let filteredOrders = user ? filterByHierarchy(realOrders, user) : realOrders;
-    let filteredFunds = user ? filterByHierarchy(realFunds, user) : realFunds;
+    let filteredClients = user
+      ? filterClientsTrustingAdmin(realClients, user, authoritativeAdminClients || [])
+      : realClients;
+    const scopedClientKeys = buildClientKeySet(filteredClients);
+    const matchRecordToScopedClient = (r: any) => {
+      const cid = String(r.clientId || r.client_id || r.userId || r.user_id || '').trim().toLowerCase();
+      return Boolean(cid && scopedClientKeys.has(cid));
+    };
+
+    let filteredPositions = user ? realPositions.filter(p => matchRecordToScopedClient(p) || filterByHierarchy([p], user).length > 0) : realPositions;
+    let filteredOrders = user ? realOrders.filter(o => matchRecordToScopedClient(o) || filterByHierarchy([o], user).length > 0) : realOrders;
+    let filteredFunds = user ? realFunds.filter(f => matchRecordToScopedClient(f) || filterByHierarchy([f], user).length > 0) : realFunds;
 
     if (userRole === 'trader_client' && clientId) {
       filteredClients = realClients.filter(c => c.id === clientId);
@@ -2672,163 +2845,116 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         }
       }
 
+      let usedJitLookup = false;
+      let canonicalMasterName: string | undefined;
+      let canonicalBrokerName: string | undefined;
+      let canonicalSubBrokerName: string | undefined;
+
       // 4. JIT Credential Lookup from Central Admin (Admin-Dashbord)
       if (!account) {
-        const adminUrl = (ADMIN_PANEL_URL || CENTRAL_ADMIN_URL || 'https://admin-dashbord-wxcq.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
-        const lookupPath = '/api/internal/v1/auth/lookup-credential';
-        const timestamp = Date.now().toString();
-        const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const lookupPayload = JSON.stringify({ identifier: cleanIdentifier, email: cleanLower, phone: cleanDigits });
+        const u = await lookupCredentialFromAdmin(cleanIdentifier, cleanLower, cleanDigits, 15000);
+        if (u) {
+          usedJitLookup = true;
+          canonicalMasterName = u.masterName || u.master_name || undefined;
+          canonicalBrokerName = u.brokerName || u.broker_name || undefined;
+          canonicalSubBrokerName = u.subBrokerName || u.sub_broker_name || undefined;
 
-        const primarySecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || INTERNAL_API_SECRET || 'vertex-internal-s2s-secret';
-        const lookupSecrets = Array.from(new Set([
-          primarySecret,
-          'vertex-internal-s2s-secret',
-          'nextrade-internal-hmac-secret-2026',
-          process.env.CENTRAL_ADMIN_INTERNAL_SECRET,
-        ].filter(Boolean))) as string[];
+          const rawRole = String(u.role || u.hierarchy_role || 'CLIENT').toUpperCase();
+          let normRole: UserRole = 'trader_client';
+          let roleTitle = 'Trader Client';
+          if (rawRole === 'SUPER_ADMIN' || rawRole === 'SUPER ADMIN') {
+            normRole = 'super_admin';
+            roleTitle = 'Super Administrator';
+          } else if (rawRole === 'MASTER' || rawRole === 'MASTER_ADMIN' || rawRole === 'MASTER ADMIN') {
+            normRole = 'master';
+            roleTitle = 'Master Admin';
+          } else if (rawRole === 'BROKER' || rawRole === 'BROKER_ADMIN' || rawRole === 'BROKER ADMIN') {
+            normRole = 'broker_admin';
+            roleTitle = 'Broker Administrator';
+          } else if (rawRole === 'SUB_BROKER' || rawRole === 'SUB-BROKER' || rawRole === 'SUB BROKER') {
+            normRole = 'sub_broker';
+            roleTitle = 'Sub-Broker / Franchisee';
+          } else if (rawRole === 'OPERATIONS' || rawRole === 'STAFF') {
+            normRole = 'operations';
+            roleTitle = 'Operations / Staff';
+          }
 
-        for (const secret of lookupSecrets) {
-          try {
-            // Sign with both dot-payload format and method-path format for universal compatibility
-            const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${lookupPayload}`).digest('hex');
-            const signatureMethod = crypto.createHmac('sha256', secret).update(`${timestamp}.POST.${lookupPath}.${lookupPayload}`).digest('hex');
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 15000); // 15-second timeout for Render cold starts
-            const lRes = await fetch(`${adminUrl}${lookupPath}`, {
-              method: 'POST',
-              headers: {
-                'content-type': 'application/json',
-                'x-internal-signature': signature,
-                'x-s2s-signature': signature,
-                'x-signature-sha256': signatureMethod,
-                'x-internal-secret': secret,
-                'x-internal-timestamp': timestamp,
-                'x-timestamp': timestamp,
-                'x-internal-nonce': nonce,
-                'x-nonce': nonce,
-                'x-tenant-id': DEFAULT_TENANT_ID,
-              },
-              body: lookupPayload,
-              signal: controller.signal,
-            });
-            clearTimeout(timer);
+          const resolvedMasterId = normRole === 'master' ? (u.masterId || u.id) : (u.masterId || u.master_id || undefined);
+          const resolvedBrokerId = normRole === 'broker_admin' ? (u.brokerId || u.id) : (u.brokerId || u.broker_id || (normRole === 'master' ? '' : 'BRK-DEFAULT-01'));
+          const resolvedSubBrokerId = normRole === 'sub_broker' ? (u.subBrokerId || u.id) : (u.subBrokerId || u.sub_broker_id || undefined);
 
-            if (!lRes.ok) {
-              const errText = await lRes.text().catch(() => '');
-              console.warn(`[JIT Credential Lookup] Central Admin lookup non-200 for "${cleanIdentifier}" (${adminUrl}): HTTP ${lRes.status} - ${errText}`);
-              if (lRes.status === 401 || lRes.status === 403) {
-                continue; // retry with fallback secret 'vertex-internal-s2s-secret'
-              }
-              break;
-            }
+          account = {
+            id: u.id,
+            userId: u.userId || u.client_code || u.clientCode || u.id,
+            name: u.name,
+            email: (u.email || cleanLower).trim().toLowerCase(),
+            phone: u.phone || cleanDigits || '',
+            passwordHash: u.passwordHash || u.password_hash || (u.password ? hashPasswordBcrypt(u.password) : hashPasswordBcrypt(passwordStr)),
+            role: normRole,
+            roleTitle,
+            brokerId: resolvedBrokerId,
+            subBrokerId: resolvedSubBrokerId,
+            masterId: resolvedMasterId,
+            tenantId: u.tenantId || u.tenant_id || DEFAULT_TENANT_ID,
+            organization: u.organization || u.company || 'NexTrade Platform',
+            pan: u.pan || 'ABCDE1234F',
+            referralCode: u.referralCode || u.referral_code || deriveReferralCode(normRole, u.id),
+            commissionShare: u.commissionShare ?? u.commission_share ?? null,
+            status: u.status || 'ACTIVE',
+            createdAt: u.createdAt || u.created_at || new Date().toISOString(),
+          };
 
-            const lData = await lRes.json().catch(() => ({}));
-            // Parse both { found: true, user: {...} } and top-level { email, passwordHash, role, ... } response shapes
-            const u = (lData?.found && lData?.user) ? lData.user : (lData?.user || (lData?.email || lData?.passwordHash ? lData : null));
+          const existingIdx = userAccounts.findIndex(x => x.id === account!.id || x.email.toLowerCase() === account!.email.toLowerCase());
+          if (existingIdx !== -1) {
+            userAccounts[existingIdx] = account;
+          } else {
+            userAccounts.push(account);
+          }
 
-            if (u) {
-              const rawRole = String(u.role || u.hierarchy_role || 'CLIENT').toUpperCase();
-              let normRole: UserRole = 'trader_client';
-              let roleTitle = 'Trader Client';
-              if (rawRole === 'SUPER_ADMIN' || rawRole === 'SUPER ADMIN') {
-                normRole = 'super_admin';
-                roleTitle = 'Super Administrator';
-              } else if (rawRole === 'MASTER' || rawRole === 'MASTER_ADMIN' || rawRole === 'MASTER ADMIN') {
-                normRole = 'master';
-                roleTitle = 'Master Admin';
-              } else if (rawRole === 'BROKER' || rawRole === 'BROKER_ADMIN' || rawRole === 'BROKER ADMIN') {
-                normRole = 'broker_admin';
-                roleTitle = 'Broker Administrator';
-              } else if (rawRole === 'SUB_BROKER' || rawRole === 'SUB-BROKER' || rawRole === 'SUB BROKER') {
-                normRole = 'sub_broker';
-                roleTitle = 'Sub-Broker / Franchisee';
-              } else if (rawRole === 'OPERATIONS' || rawRole === 'STAFF') {
-                normRole = 'operations';
-                roleTitle = 'Operations / Staff';
-              }
+          if (isUsingPostgres()) {
+            await dbRepo.insertAccount(account).catch(e => console.warn('[JIT Credential Lookup] DB upsert notice:', e.message));
+          }
 
-              const resolvedMasterId = normRole === 'master' ? (u.masterId || u.id) : (u.masterId || u.master_id || undefined);
-              const resolvedBrokerId = normRole === 'broker_admin' ? (u.brokerId || u.id) : (u.brokerId || u.broker_id || (normRole === 'master' ? 'BRK-DIRECT-01' : 'BRK-DEFAULT-01'));
-              const resolvedSubBrokerId = normRole === 'sub_broker' ? (u.subBrokerId || u.id) : (u.subBrokerId || u.sub_broker_id || undefined);
-
-              account = {
+          if (normRole === 'trader_client') {
+            const existingClient = clients.find(c => c.id === u.id || c.userId === u.id || c.email?.toLowerCase() === account!.email);
+            if (!existingClient) {
+              const initialBal = Number(u.initialBalance || u.balance || 0);
+              const newClientObj: Client = {
                 id: u.id,
-                userId: u.userId || u.client_code || u.clientCode || u.id,
+                userId: u.userId || u.id,
+                clientCode: u.clientCode || u.client_code || u.id,
                 name: u.name,
-                email: (u.email || cleanLower).trim().toLowerCase(),
-                phone: u.phone || cleanDigits || '',
-                passwordHash: u.passwordHash || u.password_hash || (u.password ? hashPasswordBcrypt(u.password) : hashPasswordBcrypt(passwordStr)),
-                role: normRole,
-                roleTitle,
-                brokerId: resolvedBrokerId,
+                email: account.email,
+                phone: account.phone,
+                pan: account.pan || 'ABCDE1234F',
+                status: (account.status || 'Active') as any,
+                isDemo: false,
+                ledgerBalance: initialBal,
+                openPnL: 0,
+                peakLedger: initialBal,
+                marginUsed: 0,
+                income: 0,
+                marginAvailable: initialBal,
+                holding: 0,
+                reqHolding: 0,
+                brokerId: resolvedBrokerId || 'BRK-ROHAN-01',
+                brokerName: canonicalBrokerName || 'Broker Desk',
+                tenantId: account.tenantId,
                 subBrokerId: resolvedSubBrokerId,
                 masterId: resolvedMasterId,
-                tenantId: u.tenantId || u.tenant_id || DEFAULT_TENANT_ID,
-                organization: u.organization || u.company || 'NexTrade Platform',
-                pan: u.pan || 'ABCDE1234F',
-                referralCode: u.referralCode || u.referral_code || deriveReferralCode(normRole, u.id),
-                commissionShare: u.commissionShare ?? u.commission_share ?? null,
-                status: u.status || 'ACTIVE',
-                createdAt: u.createdAt || u.created_at || new Date().toISOString(),
+                kycStatus: 'Verified',
+                kycDocuments: ['PAN Card', 'Aadhaar Card'],
+                createdDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+                lastActive: 'Just now',
+                riskLimit: initialBal > 0 ? initialBal * 2 : 500000,
               };
-
-              const existingIdx = userAccounts.findIndex(x => x.id === account!.id || x.email.toLowerCase() === account!.email.toLowerCase());
-              if (existingIdx !== -1) {
-                userAccounts[existingIdx] = account;
-              } else {
-                userAccounts.push(account);
-              }
-
+              clients.unshift(newClientObj);
               if (isUsingPostgres()) {
-                await dbRepo.insertAccount(account).catch(e => console.warn('[JIT Credential Lookup] DB upsert notice:', e.message));
+                await dbRepo.insertClient(newClientObj).catch(() => { });
               }
-
-              if (normRole === 'trader_client') {
-                const existingClient = clients.find(c => c.id === u.id || c.userId === u.id || c.email?.toLowerCase() === account!.email);
-                if (!existingClient) {
-                  const initialBal = Number(u.initialBalance || u.balance || 0);
-                  const newClientObj: Client = {
-                    id: u.id,
-                    userId: u.userId || u.id,
-                    clientCode: u.clientCode || u.client_code || u.id,
-                    name: u.name,
-                    email: account.email,
-                    phone: account.phone,
-                    pan: account.pan || 'ABCDE1234F',
-                    status: (account.status || 'Active') as any,
-                    isDemo: false,
-                    ledgerBalance: initialBal,
-                    openPnL: 0,
-                    peakLedger: initialBal,
-                    marginUsed: 0,
-                    income: 0,
-                    marginAvailable: initialBal,
-                    holding: 0,
-                    reqHolding: 0,
-                    brokerId: resolvedBrokerId || 'BRK-ROHAN-01',
-                    brokerName: 'Broker Desk',
-                    tenantId: account.tenantId,
-                    subBrokerId: resolvedSubBrokerId,
-                    masterId: resolvedMasterId,
-                    kycStatus: 'Verified',
-                    kycDocuments: ['PAN Card', 'Aadhaar Card'],
-                    createdDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
-                    lastActive: 'Just now',
-                    riskLimit: initialBal > 0 ? initialBal * 2 : 500000,
-                  };
-                  clients.unshift(newClientObj);
-                  if (isUsingPostgres()) {
-                    await dbRepo.insertClient(newClientObj).catch(() => { });
-                  }
-                }
-              }
-              console.log(`[JIT Credential Lookup] Successfully synced user ${u.name} (${u.id}) from Admin Panel to User Panel`);
-              break;
             }
-          } catch (jitErr: any) {
-            console.warn('[UserPanel Login] Central Admin JIT lookup notice:', jitErr?.message || jitErr);
           }
+          console.log(`[JIT Credential Lookup] Successfully synced user ${u.name} (${u.id}) from Admin Panel to User Panel`);
         }
       }
 
@@ -2929,13 +3055,38 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       account.role = normalizedRole;
       account.roleTitle = roleTitle;
 
+      // For partner logins from cached local accounts, refresh canonical hierarchy IDs & names from Admin-Dashbord
+      if (!usedJitLookup && ['master', 'broker_admin', 'sub_broker', 'super_admin'].includes(normalizedRole)) {
+        const refreshed = await lookupCredentialFromAdmin(account.email || cleanIdentifier, account.email, account.phone, 5000).catch(() => null);
+        if (refreshed) {
+          if (refreshed.name) account.name = refreshed.name;
+          if (refreshed.email) account.email = String(refreshed.email).trim().toLowerCase();
+          if (refreshed.masterId || refreshed.master_id) account.masterId = refreshed.masterId || refreshed.master_id;
+          if (refreshed.brokerId || refreshed.broker_id) account.brokerId = refreshed.brokerId || refreshed.broker_id;
+          if (refreshed.subBrokerId || refreshed.sub_broker_id) account.subBrokerId = refreshed.subBrokerId || refreshed.sub_broker_id;
+          canonicalMasterName = refreshed.masterName || refreshed.master_name || canonicalMasterName;
+          canonicalBrokerName = refreshed.brokerName || refreshed.broker_name || canonicalBrokerName;
+          canonicalSubBrokerName = refreshed.subBrokerName || refreshed.sub_broker_name || canonicalSubBrokerName;
+          if (normalizedRole === 'master' && refreshed.id) {
+            account.masterId = refreshed.masterId || refreshed.id;
+          } else if (normalizedRole === 'broker_admin' && refreshed.id) {
+            account.brokerId = refreshed.brokerId || refreshed.id;
+          } else if (normalizedRole === 'sub_broker' && refreshed.id) {
+            account.subBrokerId = refreshed.subBrokerId || refreshed.id;
+          }
+          if (isUsingPostgres()) {
+            dbRepo.insertAccount(account).catch(() => { });
+          }
+        }
+      }
+
       const resolvedMasterId = account.masterId || (account.role === 'master' ? account.id : undefined);
-      const resolvedBrokerId = account.brokerId || (account.role === 'broker_admin' ? account.id : 'BRK-ROHAN-01');
+      const resolvedBrokerId = account.brokerId || (account.role === 'broker_admin' ? account.id : '');
       const resolvedSubBrokerId = account.subBrokerId || (account.role === 'sub_broker' ? account.id : undefined);
       const resolvedClientId = account.role === 'trader_client' ? account.id : undefined;
       const resolvedReferralCode = deriveReferralCode(account.role, account.id, account.referralCode);
 
-      // Generate signed token with full hierarchy scope
+      // Generate signed token with full canonical hierarchy scope
       const token = createSignedToken({
         sub: account.id,
         name: account.name,
@@ -2944,10 +3095,13 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         roleTitle: account.roleTitle,
         brokerId: resolvedBrokerId,
         broker_id: resolvedBrokerId,
+        brokerName: canonicalBrokerName || (account.role === 'broker_admin' ? account.name : undefined),
         subBrokerId: resolvedSubBrokerId,
         sub_broker_id: resolvedSubBrokerId,
+        subBrokerName: canonicalSubBrokerName || (account.role === 'sub_broker' ? account.name : undefined),
         masterId: resolvedMasterId,
         master_id: resolvedMasterId,
+        masterName: canonicalMasterName || (account.role === 'master' ? account.name : undefined),
         clientId: resolvedClientId,
         client_id: resolvedClientId,
         tenantId: account.tenantId || DEFAULT_TENANT_ID,
@@ -3562,17 +3716,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
   app.get(['/api/dashboard/summary', '/api/dashboard/metrics'], authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
 
-    // 1. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
-    try {
-      const adminClients = await fetchScopedClientsFromAdmin(user);
-      if (adminClients.length > 0) {
-        clients = mergeClients(clients, adminClients).filter(c => !isDummyRecord(c));
-      }
-    } catch (err: any) {
-      console.warn('[Dashboard Metrics] Admin hierarchy fetch notice:', err?.message || err);
-    }
-
-    // 2. Fetch live authoritative clients and trading balances from Trading Platform
+    // 1. Fetch live authoritative clients and trading balances from Trading Platform first
     try {
       const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
       if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
@@ -3582,6 +3726,18 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       console.warn('[Dashboard Summary API] Remote client fetch notice:', err?.message || err);
     }
 
+    // 2. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
+    let adminClients: any[] = [];
+    try {
+      adminClients = await fetchScopedClientsFromAdmin(user);
+      if (adminClients.length > 0) {
+        const flagged = adminClients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
+        clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
+      }
+    } catch (err: any) {
+      console.warn('[Dashboard Metrics] Admin hierarchy fetch notice:', err?.message || err);
+    }
+
     // 3. Sync authoritative trading data (orders, positions, funds, ledger)
     try {
       await syncAuthoritativeData(user.tenantId);
@@ -3589,7 +3745,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       console.warn('[Dashboard Summary API] Remote sync notice:', err?.message || err);
     }
 
-    let metrics = calculateAuthoritativeMetrics(user.role, user.brokerId, user.role === 'trader_client' ? user.sub : undefined, user);
+    let metrics = calculateAuthoritativeMetrics(user.role, user.brokerId, user.role === 'trader_client' ? user.sub : undefined, user, adminClients);
 
       // Actively fetch live authoritative metrics from Trading Platform only for platform super_admin
       if (user.role === 'super_admin') {
@@ -3613,8 +3769,14 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         }
       }
 
-      const scopedClientsForQueue = filterByHierarchy(clients.filter(c => !isDummyRecord(c)), user);
-      const scopedOrdersForQueue = filterByHierarchy(orders.filter(o => !isDummyRecord(o)), user);
+      const scopedClientsForQueue = filterClientsTrustingAdmin(clients, user, adminClients);
+      const scopedClientKeysForQueue = buildClientKeySet(scopedClientsForQueue);
+      const scopedOrdersForQueue = orders
+        .filter(o => !isDummyRecord(o))
+        .filter(o => {
+          const cid = String(o.clientId || (o as any).userId || '').trim().toLowerCase();
+          return (cid && scopedClientKeysForQueue.has(cid)) || filterByHierarchy([o], user).length > 0;
+        });
       const hasData = scopedClientsForQueue.length > 0 || scopedOrdersForQueue.length > 0 || user.role === 'super_admin';
 
       const dates = ['16 Apr', '17 Apr', '18 Apr', '19 Apr', '20 Apr', '21 Apr', '22 Apr'];
@@ -4328,22 +4490,143 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     res.json({ success: true, trades: scopedTrades, total: scopedTrades.length });
   });
 
+  // Full Authoritative Partner Downline API ({ brokers, subBrokers, clients })
+  app.get('/api/hierarchy/downline', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.user!;
+    const roleLower = String(user.role || '').toLowerCase();
+
+    // 1. Pull live TP balances + authoritative Admin downline
+    try {
+      const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
+      if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
+        clients = mergeClients(clients, liveClientsRes.clients).filter(c => !isDummyRecord(c));
+      }
+    } catch (err: any) {
+      console.warn('[Hierarchy Downline API] Live TP clients notice:', err?.message || err);
+    }
+
+    const adminDownline = await fetchScopedDownlineFromAdmin(user);
+    if (adminDownline.clients.length > 0) {
+      const flagged = adminDownline.clients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
+      clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
+    }
+
+    try {
+      await syncAuthoritativeData(user.tenantId);
+    } catch {
+      // non-blocking
+    }
+
+    const scopedClients = enrichClientsWithLiveMtm(
+      filterClientsTrustingAdmin(clients, user, adminDownline.clients)
+    );
+
+    const normalizePartner = (p: any, defaultRole: string) => ({
+      id: p.id,
+      name: p.name || p.company || p.id,
+      email: p.email || '',
+      phone: p.phone || '',
+      role: p.role || defaultRole,
+      commissionShare: Number(p.commissionShare ?? p.commission_share ?? 0) || 0,
+      status: String(p.status || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : String(p.status || 'SUSPENDED').toUpperCase(),
+      masterId: p.masterId || p.master_id || undefined,
+      masterName: p.masterName || p.master_name || p.parentMaster || undefined,
+      brokerId: p.brokerId || p.broker_id || undefined,
+      brokerName: p.brokerName || p.broker_name || p.parentBroker || undefined,
+      clientsCount: Number(p.clientsCount ?? p.clients_count ?? 0) || 0,
+    });
+
+    const mergePartners = (adminList: any[], localList: any[], defaultRole: string) => {
+      const byKey = new Map<string, any>();
+      for (const raw of [...adminList, ...localList]) {
+        if (!raw || !raw.id) continue;
+        const n = normalizePartner(raw, defaultRole);
+        const key = String(n.id).trim().toLowerCase();
+        if (!byKey.has(key)) {
+          byKey.set(key, n);
+        } else {
+          const cur = byKey.get(key);
+          if (!cur.phone && n.phone) cur.phone = n.phone;
+          if (!cur.email && n.email) cur.email = n.email;
+          if (!cur.commissionShare && n.commissionShare) cur.commissionShare = n.commissionShare;
+          if (!cur.clientsCount && n.clientsCount) cur.clientsCount = n.clientsCount;
+        }
+      }
+      return Array.from(byKey.values());
+    };
+
+    const userMasterId = String(user.masterId || (user as any).master_id || user.sub || '').trim().toLowerCase();
+    const userBrokerId = String(user.brokerId || (user as any).broker_id || user.sub || '').trim().toLowerCase();
+    const userName = String(user.name || '').trim().toLowerCase();
+
+    let scopedBrokers: any[] = [];
+    let scopedSubBrokers: any[] = [];
+
+    if (roleLower === 'super_admin' || roleLower === 'master' || roleLower === 'master_admin') {
+      const localBrokers = userAccounts.filter(acc => {
+        if (acc.role !== 'broker_admin') return false;
+        if (roleLower === 'super_admin') return true;
+        return String(acc.masterId || '').trim().toLowerCase() === userMasterId;
+      });
+      scopedBrokers = mergePartners(adminDownline.brokers, localBrokers, 'BROKER');
+
+      const brokerIdSet = new Set(scopedBrokers.map(b => String(b.id).trim().toLowerCase()));
+      const localSubs = userAccounts.filter(acc => {
+        if (acc.role !== 'sub_broker') return false;
+        if (roleLower === 'super_admin') return true;
+        return String(acc.masterId || '').trim().toLowerCase() === userMasterId ||
+          brokerIdSet.has(String(acc.brokerId || '').trim().toLowerCase());
+      });
+      scopedSubBrokers = mergePartners(adminDownline.subBrokers, localSubs, 'SUB_BROKER');
+    } else if (roleLower === 'broker_admin' || roleLower === 'broker') {
+      const localSubs = userAccounts.filter(acc =>
+        acc.role === 'sub_broker' &&
+        (String(acc.brokerId || '').trim().toLowerCase() === userBrokerId ||
+          (userName && String((acc as any).brokerName || '').trim().toLowerCase() === userName))
+      );
+      scopedSubBrokers = mergePartners(adminDownline.subBrokers, localSubs, 'SUB_BROKER');
+    }
+
+    // Recompute live client counts per Broker and Sub-Broker from scoped clients
+    for (const sb of scopedSubBrokers) {
+      const sbId = String(sb.id).trim().toLowerCase();
+      const sbName = String(sb.name || '').trim().toLowerCase();
+      const matched = scopedClients.filter(c =>
+        String(c.subBrokerId || '').trim().toLowerCase() === sbId ||
+        (sbName && String((c as any).subBrokerName || '').trim().toLowerCase() === sbName)
+      ).length;
+      sb.clientsCount = Math.max(sb.clientsCount || 0, matched);
+    }
+    for (const b of scopedBrokers) {
+      const bId = String(b.id).trim().toLowerCase();
+      const bName = String(b.name || '').trim().toLowerCase();
+      const childSubIds = new Set(
+        scopedSubBrokers
+          .filter(sb => String(sb.brokerId || '').trim().toLowerCase() === bId)
+          .map(sb => String(sb.id).trim().toLowerCase())
+      );
+      const matched = scopedClients.filter(c =>
+        String(c.brokerId || '').trim().toLowerCase() === bId ||
+        (bName && String(c.brokerName || '').trim().toLowerCase() === bName) ||
+        (c.subBrokerId && childSubIds.has(String(c.subBrokerId).trim().toLowerCase()))
+      ).length;
+      b.clientsCount = Math.max(b.clientsCount || 0, matched);
+    }
+
+    res.json({
+      success: true,
+      brokers: scopedBrokers,
+      subBrokers: scopedSubBrokers,
+      clients: scopedClients,
+    });
+  });
+
   // Clients API with Hierarchy & Authoritative Real-Time Data
   app.get(['/api/clients', '/api/admin/clients'], authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
     const { q, status, hideDemo } = req.query;
 
-    // 1. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
-    try {
-      const adminClients = await fetchScopedClientsFromAdmin(user);
-      if (adminClients.length > 0) {
-        clients = mergeClients(clients, adminClients).filter(c => !isDummyRecord(c));
-      }
-    } catch (err: any) {
-      console.warn('[Clients API] Admin hierarchy fetch notice:', err?.message || err);
-    }
-
-    // 2. Actively fetch live authoritative clients and balances from Trading Platform
+    // 1. Actively fetch live authoritative clients and balances from Trading Platform first
     try {
       const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
       if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
@@ -4353,6 +4636,18 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       console.warn('[Clients API] Remote fetch notice:', err.message);
     }
 
+    // 2. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
+    let adminClients: any[] = [];
+    try {
+      adminClients = await fetchScopedClientsFromAdmin(user);
+      if (adminClients.length > 0) {
+        const flagged = adminClients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
+        clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
+      }
+    } catch (err: any) {
+      console.warn('[Clients API] Admin hierarchy fetch notice:', err?.message || err);
+    }
+
     // 3. Actively sync authoritative trading data
     try {
       await syncAuthoritativeData(user.tenantId);
@@ -4360,8 +4655,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       console.warn('[Clients API] Remote sync notice:', err?.message || err);
     }
 
-    // Display records according to hierarchy role
-      let result = filterByHierarchy(clients.filter(c => !isDummyRecord(c)), user);
+    // Display records trusting Admin-Dashbord canonical downline merged with local clients
+      let result = filterClientsTrustingAdmin(clients, user, adminClients);
 
       if (hideDemo === 'true') {
         result = result.filter(c => !c.isDemo);
@@ -4383,37 +4678,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         );
       }
 
-      // Enrich clients with live MTM P&L and available margin from open positions
-      const openPos = positions.filter(p => p.netQty !== 0 && !isDummyRecord(p));
-      const pnlByClient = new Map<string, { pnl: number; margin: number }>();
-      for (const p of openPos) {
-        const livePrice = liveLtpLookup(p.instrument);
-        const curPrice = livePrice > 0 ? livePrice : p.currentPrice;
-        const isBuy = p.netQty > 0;
-        const pnl = (curPrice > 0 && p.avgPrice > 0) ? (isBuy ? (curPrice - p.avgPrice) * p.netQty : (p.avgPrice - curPrice) * Math.abs(p.netQty)) : (p.unrealisedPnL || 0);
-        const mUsed = p.marginUsed || 0;
-        const keys = [p.clientId, p.clientName].filter(Boolean);
-        for (const k of keys) {
-          const cur = pnlByClient.get(k.toLowerCase()) || { pnl: 0, margin: 0 };
-          cur.pnl += pnl;
-          cur.margin += mUsed;
-          pnlByClient.set(k.toLowerCase(), cur);
-        }
-      }
-
-      result.forEach(c => {
-        const m = pnlByClient.get(c.id.toLowerCase()) ||
-          (c.userId ? pnlByClient.get(c.userId.toLowerCase()) : null) ||
-          pnlByClient.get(c.name.toLowerCase()) ||
-          (c.clientCode ? pnlByClient.get(c.clientCode.toLowerCase()) : null);
-        if (m) {
-          c.openPnL = Number(m.pnl.toFixed(2));
-          c.marginUsed = Number(m.margin.toFixed(2));
-          c.marginAvailable = Number((c.ledgerBalance + c.openPnL - c.marginUsed).toFixed(2));
-        }
-        c.balance = c.ledgerBalance;
-        c.marginAvailable = Number(((c.ledgerBalance || 0) + (c.openPnL || 0) - (c.marginUsed || 0)).toFixed(2));
-      });
+      enrichClientsWithLiveMtm(result);
 
       res.json({ success: true, clients: result, total: result.length });
     });
@@ -4427,10 +4692,10 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     }
 
     // Hierarchy validation
-    if (user.role === 'trader_client' && client.id !== user.sub) {
+    if (user.role === 'trader_client' && client.id !== user.sub && client.id !== user.clientId) {
       return res.status(403).json({ success: false, message: 'Forbidden: You cannot access another client profile' });
     }
-    if (user.role === 'sub_broker' && client.subBrokerId && client.subBrokerId !== user.sub && client.subBrokerId !== 'SUB-BRK-001') {
+    if (user.role === 'sub_broker' && client.subBrokerId && client.subBrokerId !== user.sub && client.subBrokerId !== user.subBrokerId && client.subBrokerId !== 'SUB-BRK-001') {
       return res.status(403).json({ success: false, message: 'Forbidden: Client is not assigned to your sub-broker hierarchy' });
     }
 
