@@ -67,6 +67,11 @@ interface AppContextType {
   // Real-time state & Refresh
   refreshTrigger: number;
   triggerRefresh: (force?: boolean) => void;
+  downlineClients: Client[];
+  downlineBrokers: any[];
+  downlineSubBrokers: any[];
+  isLoadingClients: boolean;
+  refreshDownline: () => Promise<void>;
   isRealtimeConnected: boolean;
   lastTickTimestamp: string;
   latestTicks: Record<string, Partial<MarketInstrument>>;
@@ -194,6 +199,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, []);
   
   const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
+  const [downlineClients, setDownlineClients] = useState<Client[]>([]);
+  const [downlineBrokers, setDownlineBrokers] = useState<any[]>([]);
+  const [downlineSubBrokers, setDownlineSubBrokers] = useState<any[]>([]);
+  const [isLoadingClients, setIsLoadingClients] = useState<boolean>(false);
+  const inFlightDownlineRef = useRef<boolean>(false);
   const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(false);
   const [lastTickTimestamp, setLastTickTimestamp] = useState<string>('Just now');
   const [latestTicks, setLatestTicks] = useState<Record<string, Partial<MarketInstrument>>>({});
@@ -276,6 +286,45 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     lastRefreshTimestampRef.current = now;
     setRefreshTrigger((prev) => prev + 1);
   }, []);
+
+  const refreshDownline = useCallback(async () => {
+    const token = getAuthToken();
+    if (!token || inFlightDownlineRef.current) return;
+    inFlightDownlineRef.current = true;
+    if (downlineClients.length === 0) {
+      setIsLoadingClients(true);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await api.getHierarchyDownline(controller.signal);
+      if (Array.isArray(res.clients)) setDownlineClients(res.clients);
+      if (Array.isArray(res.brokers)) setDownlineBrokers(res.brokers);
+      if (Array.isArray(res.subBrokers)) setDownlineSubBrokers(res.subBrokers);
+    } catch {
+      try {
+        const fallbackClients = await api.getClients({ signal: controller.signal });
+        if (Array.isArray(fallbackClients)) setDownlineClients(fallbackClients);
+      } catch {
+        // Non-blocking fallback
+      }
+    } finally {
+      clearTimeout(timer);
+      inFlightDownlineRef.current = false;
+      setIsLoadingClients(false);
+    }
+  }, [downlineClients.length]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      void refreshDownline();
+    } else {
+      setDownlineClients([]);
+      setDownlineBrokers([]);
+      setDownlineSubBrokers([]);
+      setIsLoadingClients(false);
+    }
+  }, [isAuthenticated, currentUser?.id, refreshTrigger, refreshDownline]);
 
   // Fetch public White-Label Branding immediately on mount (works on Login screen before auth)
   useEffect(() => {
@@ -1128,6 +1177,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsCompactMode,
     refreshTrigger,
     triggerRefresh,
+    downlineClients,
+    downlineBrokers,
+    downlineSubBrokers,
+    isLoadingClients,
+    refreshDownline,
     isRealtimeConnected,
     lastTickTimestamp,
     latestTicks,
@@ -1180,6 +1234,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     isCompactMode,
     refreshTrigger,
     triggerRefresh,
+    downlineClients,
+    downlineBrokers,
+    downlineSubBrokers,
+    isLoadingClients,
+    refreshDownline,
     isRealtimeConnected,
     lastTickTimestamp,
     latestTicks,

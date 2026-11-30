@@ -265,7 +265,7 @@ export class TradingPlatformClient extends EventEmitter {
     }
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3000);
+      const timeout = setTimeout(() => controller.abort(), 1200);
       const res = await fetch(`${this.baseUrl}/health`, { signal: controller.signal });
       clearTimeout(timeout);
       const remoteTimeStr = res.headers.get('date');
@@ -354,7 +354,7 @@ export class TradingPlatformClient extends EventEmitter {
       method: 'GET',
       path: '/api/internal/v1/trading/clients?limit=80',
       tenantId: cleanTenant,
-      timeoutMs: 60000
+      timeoutMs: 4500
     });
     if (res.success) {
       const clients = res.data?.clients || res.data?.items || (Array.isArray(res.data) ? res.data : ((res as any).clients || []));
@@ -456,8 +456,12 @@ export class TradingPlatformClient extends EventEmitter {
     const qs = queryParams.toString();
     const effectiveSecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || this.secret || 'vertex-internal-s2s-secret';
 
-    const callAdminHierarchyPath = async (basePath: string): Promise<any | null> => {
-      await this.syncClockOffset().catch(() => {});
+    const callAdminHierarchyPath = async (basePath: string): Promise<{ status: number; data: any | null }> => {
+      if (!this.lastClockSync) {
+        await this.syncClockOffset().catch(() => {});
+      } else {
+        void this.syncClockOffset().catch(() => {});
+      }
       const pullPath = `${basePath}${qs ? `?${qs}` : ''}`;
       const timestamp = (Date.now() + this.clockOffsetMs).toString();
       const nonce = crypto.randomUUID();
@@ -465,7 +469,7 @@ export class TradingPlatformClient extends EventEmitter {
       const signature = crypto.createHmac('sha256', effectiveSecret).update(sigPayload).digest('hex');
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
+      const timer = setTimeout(() => controller.abort(), 4500);
       try {
         const res = await fetch(`${this.adminPanelUrl}${pullPath}`, {
           method: 'GET',
@@ -482,18 +486,21 @@ export class TradingPlatformClient extends EventEmitter {
           signal: controller.signal,
         });
         if (res.ok) {
-          return await res.json().catch(() => null);
+          const parsed = await res.json().catch(() => null);
+          return { status: res.status, data: parsed };
         }
+        return { status: res.status, data: null };
       } catch (err: any) {
         console.warn(`[fetchScopedDownlineFromAdmin] ${basePath} notice:`, err?.message || err);
+        return { status: 0, data: null };
       } finally {
         clearTimeout(timer);
       }
-      return null;
     };
 
-    // Primary: /api/internal/v1/hierarchy/downline; Fallback: /api/internal/v1/hierarchy/clients
-    const downlineData = await callAdminHierarchyPath('/api/internal/v1/hierarchy/downline');
+    // Primary: /api/internal/v1/hierarchy/downline (strict 4500ms timeout); fallback to /clients only if /downline not implemented (404/405)
+    const downlineRes = await callAdminHierarchyPath('/api/internal/v1/hierarchy/downline');
+    const downlineData = downlineRes.data;
     if (downlineData && (Array.isArray(downlineData.clients) || Array.isArray(downlineData.brokers) || Array.isArray(downlineData.subBrokers))) {
       const result = {
         brokers: Array.isArray(downlineData.brokers) ? downlineData.brokers : [],
@@ -504,12 +511,14 @@ export class TradingPlatformClient extends EventEmitter {
       return { success: true, ...result };
     }
 
-    const clientsData = await callAdminHierarchyPath('/api/internal/v1/hierarchy/clients');
-    if (clientsData) {
-      const rawList = Array.isArray(clientsData?.clients) ? clientsData.clients : (Array.isArray(clientsData) ? clientsData : []);
-      const result = { brokers: [], subBrokers: [], clients: rawList };
-      this.setCache(cacheKey, result);
-      return { success: true, ...result };
+    if (downlineRes.status === 404 || downlineRes.status === 405) {
+      const clientsRes = await callAdminHierarchyPath('/api/internal/v1/hierarchy/clients');
+      if (clientsRes.data) {
+        const rawList = Array.isArray(clientsRes.data?.clients) ? clientsRes.data.clients : (Array.isArray(clientsRes.data) ? clientsRes.data : []);
+        const result = { brokers: [], subBrokers: [], clients: rawList };
+        this.setCache(cacheKey, result);
+        return { success: true, ...result };
+      }
     }
 
     const fallback = this.getLastSuccessful<{ brokers: any[]; subBrokers: any[]; clients: any[] }>(cacheKey);
@@ -726,12 +735,13 @@ export class TradingPlatformClient extends EventEmitter {
       }
     };
 
-    const primary = await this.fetchLiveClients(primaryTenant);
+    const [primary, secondary] = await Promise.all([
+      this.fetchLiveClients(primaryTenant),
+      this.fetchLiveClients(secondaryTenant),
+    ]);
     if (primary.success && Array.isArray(primary.clients)) {
       addCleanClients(primary.clients);
     }
-
-    const secondary = await this.fetchLiveClients(secondaryTenant);
     if (secondary.success && Array.isArray(secondary.clients)) {
       addCleanClients(secondary.clients);
     }

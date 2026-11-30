@@ -21,9 +21,12 @@ import {
 } from './types/index.ts';
 import { parseCleanNumber, liveLtpLookup } from './utils/cleanNumber.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, '..', 'data');
+const _metaUrl = typeof import.meta !== 'undefined' ? (import.meta as any).url : undefined;
+const _dbFile = _metaUrl ? fileURLToPath(_metaUrl) : (typeof __filename !== 'undefined' ? __filename : path.join(process.cwd(), 'src', 'db.ts'));
+const _dbDir = path.dirname(_dbFile);
+const DATA_DIR = fs.existsSync(path.join(_dbDir, '..', 'package.json'))
+  ? path.join(_dbDir, '..', 'data')
+  : (fs.existsSync(path.join(_dbDir, 'package.json')) ? path.join(_dbDir, 'data') : path.join(process.cwd(), 'data'));
 const PERSISTENCE_FILE = path.join(DATA_DIR, 'persistence-store.json');
 
 export interface DatabaseStatus {

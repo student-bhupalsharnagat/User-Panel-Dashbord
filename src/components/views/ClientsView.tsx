@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Users,
   UserCheck,
@@ -37,19 +37,25 @@ export const ClientsView: React.FC = () => {
     isCompactMode,
     currentUser,
     liveClientsMtm,
+    downlineClients: ctxClients,
+    downlineBrokers: ctxBrokers,
+    downlineSubBrokers: ctxSubBrokers,
+    isLoadingClients: ctxLoadingClients,
   } = useApp();
 
-  const [clients, setClients] = useState<Client[]>([]);
+  const [clients, setClients] = useState<Client[]>(() => ctxClients || []);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('All statuses');
   const [hideDemo, setHideDemo] = useState(false);
   const [accountTypeTab, setAccountTypeTab] = useState<'All' | 'Real' | 'Demo'>('All');
   const [activeDirectoryTab, setActiveDirectoryTab] = useState<'clients' | 'brokers' | 'subBrokers'>('clients');
-  const [downlineBrokers, setDownlineBrokers] = useState<any[]>([]);
-  const [downlineSubBrokers, setDownlineSubBrokers] = useState<any[]>([]);
+  const [downlineBrokers, setDownlineBrokers] = useState<any[]>(() => ctxBrokers || []);
+  const [downlineSubBrokers, setDownlineSubBrokers] = useState<any[]>(() => ctxSubBrokers || []);
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(() => ctxClients.length === 0 && ctxLoadingClients);
+  const hasLoadedOnceRef = useRef<boolean>(ctxClients.length > 0);
+  const inFlightRef = useRef<boolean>(false);
 
   const userRoleLower = String(currentUser?.role || '').toLowerCase();
   const isMasterOrSuper = userRoleLower === 'master' || userRoleLower === 'master_admin' || userRoleLower === 'super_admin';
@@ -57,47 +63,78 @@ export const ClientsView: React.FC = () => {
   const showBrokersTab = isMasterOrSuper;
   const showSubBrokersTab = isMasterOrSuper || isBrokerRole;
 
+  // Keep synced with AppContext downline state when unfiltered
+  useEffect(() => {
+    if (!searchQuery && statusFilter === 'All statuses' && !hideDemo && accountTypeTab === 'All' && ctxClients.length > 0) {
+      setClients(ctxClients);
+      hasLoadedOnceRef.current = true;
+      setLoading(false);
+    }
+    if (ctxBrokers.length > 0) setDownlineBrokers(ctxBrokers);
+    if (ctxSubBrokers.length > 0) setDownlineSubBrokers(ctxSubBrokers);
+  }, [ctxClients, ctxBrokers, ctxSubBrokers, searchQuery, statusFilter, hideDemo, accountTypeTab]);
+
   useEffect(() => {
     setPage(1);
   }, [searchQuery, statusFilter, hideDemo, accountTypeTab, activeDirectoryTab]);
 
   useEffect(() => {
     let isMounted = true;
+    let activeController: AbortController | null = null;
+    let activeTimer: ReturnType<typeof setTimeout> | null = null;
+
     const fetchClients = () => {
-      if (clients.length === 0) {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (!hasLoadedOnceRef.current && clients.length === 0) {
         setLoading(true);
       }
+
+      const controller = new AbortController();
+      activeController = controller;
+      const timer = setTimeout(() => controller.abort(), 6000);
+      activeTimer = timer;
+
       const clientsPromise = api.getClients({
         q: searchQuery,
         status: statusFilter,
         hideDemo: hideDemo || accountTypeTab === 'Real',
+        signal: controller.signal,
       });
       const downlinePromise = (isMasterOrSuper || isBrokerRole)
-        ? api.getHierarchyDownline().catch(() => null)
+        ? api.getHierarchyDownline(controller.signal).catch(() => null)
         : Promise.resolve(null);
 
-      Promise.all([clientsPromise, downlinePromise])
-        .then(([data, downline]) => {
+      Promise.allSettled([clientsPromise, downlinePromise])
+        .then(([clientsRes, downlineRes]) => {
           if (!isMounted) return;
-          if (Array.isArray(data)) {
-            setClients(data);
+          if (clientsRes.status === 'fulfilled' && Array.isArray(clientsRes.value)) {
+            setClients(clientsRes.value);
+          } else if (downlineRes.status === 'fulfilled' && downlineRes.value && Array.isArray(downlineRes.value.clients) && !searchQuery) {
+            setClients(downlineRes.value.clients);
           }
-          if (downline) {
-            if (Array.isArray(downline.brokers)) setDownlineBrokers(downline.brokers);
-            if (Array.isArray(downline.subBrokers)) setDownlineSubBrokers(downline.subBrokers);
+          if (downlineRes.status === 'fulfilled' && downlineRes.value) {
+            if (Array.isArray(downlineRes.value.brokers)) setDownlineBrokers(downlineRes.value.brokers);
+            if (Array.isArray(downlineRes.value.subBrokers)) setDownlineSubBrokers(downlineRes.value.subBrokers);
           }
         })
         .catch((err) => console.error('Failed to load clients:', err))
         .finally(() => {
+          clearTimeout(timer);
+          inFlightRef.current = false;
+          hasLoadedOnceRef.current = true;
           if (isMounted) setLoading(false);
         });
     };
 
     fetchClients();
-    const interval = setInterval(fetchClients, 2500);
+    const interval = setInterval(fetchClients, 3000);
     return () => {
       isMounted = false;
       clearInterval(interval);
+      if (activeTimer) clearTimeout(activeTimer);
+      activeController?.abort();
+      inFlightRef.current = false;
     };
   }, [searchQuery, statusFilter, hideDemo, accountTypeTab, refreshTrigger, isMasterOrSuper, isBrokerRole]);
 
@@ -376,7 +413,16 @@ export const ClientsView: React.FC = () => {
                   </tr>
                 ) : filteredPartners.map((partner) => (
                   <tr key={partner.id} className="hover:bg-slate-800/60 transition-colors">
-                    <td className={`${cellPad} font-sans font-semibold text-slate-200`}>{partner.name}</td>
+                    <td className={`${cellPad} font-sans font-semibold text-slate-200`}>
+                      <div className="flex flex-col min-w-0">
+                        <span className="truncate">{partner.name}</span>
+                        {activeDirectoryTab === 'subBrokers' && (partner.brokerName || partner.brokerId) && (
+                          <span className="text-[10px] font-normal text-slate-400 truncate">
+                            Broker: {partner.brokerName || partner.brokerId}
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className={`${cellPad} font-bold text-white`}>{partner.id}</td>
                     <td className={`${cellPad} font-sans text-slate-300`}>{partner.email || '—'}</td>
                     <td className={`${cellPad} text-slate-300`}>{partner.phone ? formatIndianPhone(partner.phone) : '—'}</td>
@@ -637,6 +683,13 @@ export const ClientsView: React.FC = () => {
                       <div className="flex flex-col min-w-0">
                         <span className="font-semibold text-slate-200 text-xs truncate">{client.name}</span>
                         <span className="font-mono text-[11px] text-slate-400 truncate">{formatIndianPhone(client.phone)}</span>
+                        {(isMasterOrSuper || isBrokerRole) && ((client as any).brokerName || (client as any).subBrokerName) && (
+                          <span className="text-[10px] text-slate-500 truncate">
+                            {(client as any).brokerName ? `Broker: ${(client as any).brokerName}` : ''}
+                            {(client as any).brokerName && (client as any).subBrokerName && (client as any).subBrokerName !== 'Unassigned' ? ' · ' : ''}
+                            {(client as any).subBrokerName && (client as any).subBrokerName !== 'Unassigned' ? `Sub: ${(client as any).subBrokerName}` : ''}
+                          </span>
+                        )}
                       </div>
                     </td>
 

@@ -44,8 +44,19 @@ import { parseCleanNumber, liveLtpLookup, updateLivePrice, updateLivePrices, get
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process Guard] Unhandled Rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[Process Guard] Uncaught Exception:', err);
+});
+
+const _metaUrl = typeof import.meta !== 'undefined' ? (import.meta as any).url : undefined;
+const _entryFile = _metaUrl ? fileURLToPath(_metaUrl) : (typeof __filename !== 'undefined' ? __filename : path.join(process.cwd(), 'server.ts'));
+const _entryDir = path.dirname(_entryFile);
+const ROOT_DIR = fs.existsSync(path.join(_entryDir, 'package.json'))
+  ? _entryDir
+  : (fs.existsSync(path.join(_entryDir, '..', 'package.json')) ? path.dirname(_entryDir) : process.cwd());
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const app = express();
@@ -1051,7 +1062,7 @@ const reportsList: ReportItem[] = [
 // ==========================================
 // PERSISTENT DATA ADAPTER & RESTART RECOVERY
 // ==========================================
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
 const PERSISTENCE_FILE = path.join(DATA_DIR, 'persistence-store.json');
 
 function seedDefaultNotificationOrders() {
@@ -3716,33 +3727,36 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
   app.get(['/api/dashboard/summary', '/api/dashboard/metrics'], authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
 
-    // 1. Fetch live authoritative clients and trading balances from Trading Platform first
-    try {
-      const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
-      if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
-        clients = mergeClients(clients, liveClientsRes.clients).filter(c => !isDummyRecord(c));
-      }
-    } catch (err: any) {
-      console.warn('[Dashboard Summary API] Remote client fetch notice:', err?.message || err);
+    const [liveResSettled, adminResSettled] = await Promise.allSettled([
+      tradingPlatformClient.fetchAllLiveClients(user.tenantId),
+      fetchScopedClientsFromAdmin(user),
+    ]);
+
+    if (liveResSettled.status === 'fulfilled' && liveResSettled.value?.success && Array.isArray(liveResSettled.value.clients) && liveResSettled.value.clients.length > 0) {
+      clients = mergeClients(clients, liveResSettled.value.clients).filter(c => !isDummyRecord(c));
+    } else if (liveResSettled.status === 'rejected') {
+      console.warn('[Dashboard Summary API] Remote client fetch notice:', liveResSettled.reason?.message);
     }
 
-    // 2. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
     let adminClients: any[] = [];
-    try {
-      adminClients = await fetchScopedClientsFromAdmin(user);
+    if (adminResSettled.status === 'fulfilled' && Array.isArray(adminResSettled.value)) {
+      adminClients = adminResSettled.value;
       if (adminClients.length > 0) {
         const flagged = adminClients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
         clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
       }
-    } catch (err: any) {
-      console.warn('[Dashboard Metrics] Admin hierarchy fetch notice:', err?.message || err);
+    } else if (adminResSettled.status === 'rejected') {
+      console.warn('[Dashboard Metrics] Admin hierarchy fetch notice:', adminResSettled.reason?.message);
     }
 
-    // 3. Sync authoritative trading data (orders, positions, funds, ledger)
-    try {
-      await syncAuthoritativeData(user.tenantId);
-    } catch (err: any) {
-      console.warn('[Dashboard Summary API] Remote sync notice:', err?.message || err);
+    // Non-blocking background sync (caps initial empty-cache sync at 1500ms so response stays fast)
+    if (positions.length === 0 && orders.length === 0) {
+      await Promise.race([
+        syncAuthoritativeData(user.tenantId).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+    } else {
+      void syncAuthoritativeData(user.tenantId).catch(() => {});
     }
 
     let metrics = calculateAuthoritativeMetrics(user.role, user.brokerId, user.role === 'trader_client' ? user.sub : undefined, user, adminClients);
@@ -4495,26 +4509,32 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     const user = req.user!;
     const roleLower = String(user.role || '').toLowerCase();
 
-    // 1. Pull live TP balances + authoritative Admin downline
-    try {
-      const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
-      if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
-        clients = mergeClients(clients, liveClientsRes.clients).filter(c => !isDummyRecord(c));
-      }
-    } catch (err: any) {
-      console.warn('[Hierarchy Downline API] Live TP clients notice:', err?.message || err);
+    // 1. Pull live TP balances & authoritative Admin downline in parallel (strictly <= 4500ms)
+    const [liveResSettled, adminDownlineSettled] = await Promise.allSettled([
+      tradingPlatformClient.fetchAllLiveClients(user.tenantId),
+      fetchScopedDownlineFromAdmin(user),
+    ]);
+
+    if (liveResSettled.status === 'fulfilled' && liveResSettled.value?.success && Array.isArray(liveResSettled.value.clients) && liveResSettled.value.clients.length > 0) {
+      clients = mergeClients(clients, liveResSettled.value.clients).filter(c => !isDummyRecord(c));
     }
 
-    const adminDownline = await fetchScopedDownlineFromAdmin(user);
+    const adminDownline = adminDownlineSettled.status === 'fulfilled'
+      ? adminDownlineSettled.value
+      : { brokers: [], subBrokers: [], clients: [] };
+
     if (adminDownline.clients.length > 0) {
       const flagged = adminDownline.clients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
       clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
     }
 
-    try {
-      await syncAuthoritativeData(user.tenantId);
-    } catch {
-      // non-blocking
+    if (positions.length === 0 && orders.length === 0) {
+      await Promise.race([
+        syncAuthoritativeData(user.tenantId).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+    } else {
+      void syncAuthoritativeData(user.tenantId).catch(() => {});
     }
 
     const scopedClients = enrichClientsWithLiveMtm(
@@ -4626,33 +4646,36 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     const user = req.user!;
     const { q, status, hideDemo } = req.query;
 
-    // 1. Actively fetch live authoritative clients and balances from Trading Platform first
-    try {
-      const liveClientsRes = await tradingPlatformClient.fetchAllLiveClients(user.tenantId);
-      if (liveClientsRes.success && Array.isArray(liveClientsRes.clients) && liveClientsRes.clients.length > 0) {
-        clients = mergeClients(clients, liveClientsRes.clients).filter(c => !isDummyRecord(c));
-      }
-    } catch (err: any) {
-      console.warn('[Clients API] Remote fetch notice:', err.message);
+    // 1. Pull live TP balances & authoritative Admin downline in parallel (strictly <= 4500ms)
+    const [liveResSettled, adminResSettled] = await Promise.allSettled([
+      tradingPlatformClient.fetchAllLiveClients(user.tenantId),
+      fetchScopedClientsFromAdmin(user),
+    ]);
+
+    if (liveResSettled.status === 'fulfilled' && liveResSettled.value?.success && Array.isArray(liveResSettled.value.clients) && liveResSettled.value.clients.length > 0) {
+      clients = mergeClients(clients, liveResSettled.value.clients).filter(c => !isDummyRecord(c));
+    } else if (liveResSettled.status === 'rejected') {
+      console.warn('[Clients API] Remote fetch notice:', liveResSettled.reason?.message);
     }
 
-    // 2. Authoritatively pull latest hierarchy clients from Central Admin (Admin-Dashbord)
     let adminClients: any[] = [];
-    try {
-      adminClients = await fetchScopedClientsFromAdmin(user);
+    if (adminResSettled.status === 'fulfilled' && Array.isArray(adminResSettled.value)) {
+      adminClients = adminResSettled.value;
       if (adminClients.length > 0) {
         const flagged = adminClients.map((c: any) => ({ ...c, _authoritativeAdmin: true }));
         clients = mergeClients(clients, flagged).filter(c => !isDummyRecord(c));
       }
-    } catch (err: any) {
-      console.warn('[Clients API] Admin hierarchy fetch notice:', err?.message || err);
+    } else if (adminResSettled.status === 'rejected') {
+      console.warn('[Clients API] Admin hierarchy fetch notice:', adminResSettled.reason?.message);
     }
 
-    // 3. Actively sync authoritative trading data
-    try {
-      await syncAuthoritativeData(user.tenantId);
-    } catch (err: any) {
-      console.warn('[Clients API] Remote sync notice:', err?.message || err);
+    if (positions.length === 0 && orders.length === 0) {
+      await Promise.race([
+        syncAuthoritativeData(user.tenantId).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+    } else {
+      void syncAuthoritativeData(user.tenantId).catch(() => {});
     }
 
     // Display records trusting Admin-Dashbord canonical downline merged with local clients
@@ -7012,7 +7035,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       });
       app.use(vite.middlewares);
     } else {
-      const distPath = path.join(__dirname, 'dist');
+      const distPath = path.join(ROOT_DIR, 'dist');
       const indexPath = path.join(distPath, 'index.html');
       app.use(express.static(distPath));
       app.get('*', (_req: Request, res: Response) => {

@@ -93,33 +93,43 @@ function generateIdempotencyKey(): string {
   return `IDEMP-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-async function authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+async function authenticatedFetch(
+  input: RequestInfo | URL,
+  init: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
   const token = getAuthToken();
   const headers = new Headers(init.headers || {});
-  
+  const { timeoutMs, ...restInit } = init;
+
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
   // Set default content type if body is present
-  if (init.body && !headers.has('Content-Type')) {
+  if (restInit.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
   const url = typeof input === 'string' ? resolveApiUrl(input) : input;
+  const controller = (!restInit.signal && timeoutMs) ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const fetchInit: RequestInit = {
+    ...restInit,
+    headers,
+    ...(controller ? { signal: controller.signal } : {}),
+  };
 
   try {
-    const res = await fetch(url, {
-      ...init,
-      headers,
-    });
+    const res = await fetch(url, fetchInit);
     return res;
   } catch (err) {
-    // If external host is unreachable, fallback to relative local route
-    if (typeof input === 'string' && !input.startsWith('http')) {
-      return fetch(input, { ...init, headers });
+    // If external host is unreachable and not aborted, fallback to relative local route
+    if (!controller?.signal.aborted && typeof input === 'string' && !input.startsWith('http')) {
+      return fetch(input, fetchInit);
     }
     throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -156,36 +166,40 @@ function normalizeClients(data: any): Client[] {
 
     return {
       id,
+      userId: item.userId || item.user_id || id,
+      clientCode: item.clientCode || item.client_code || id,
       name: String(item.name || item.fullName || item.username || 'Unnamed Client'),
       email,
       phone,
       pan: String(item.pan || 'N/A'),
-    status: (item.status === 'Active' || item.status === 'Inactive' || item.status === 'Suspended')
-      ? item.status
-      : (item.isActive === false ? 'Inactive' : 'Active'),
-    isDemo: item.isDemo !== undefined ? Boolean(item.isDemo) : Boolean(item.accountType === 'demo' || item.type === 'demo'),
-    ledgerBalance: Number(item.ledgerBalance ?? item.balance ?? 0),
-    openPnL: Number(item.openPnL ?? item.openPnl ?? item.pnl ?? 0),
-    openPnl: Number(item.openPnL ?? item.openPnl ?? item.pnl ?? 0),
-    peakLedger: Number(item.peakLedger ?? item.ledgerBalance ?? item.balance ?? 0),
-    marginUsed: Number(item.marginUsed ?? item.margin ?? 0),
-    income: Number(item.income ?? 0),
-    marginAvailable: Number(item.marginAvailable ?? item.availableMargin ?? (item.ledgerBalance ?? item.balance ?? 0)),
-    availableMargin: Number(item.marginAvailable ?? item.availableMargin ?? (item.ledgerBalance ?? item.balance ?? 0)),
-    brokerId: String(item.brokerId || 'BRK-ROHAN-01'),
-    brokerName: String(item.brokerName || 'Rohan Sen'),
-    subBrokerId: String(item.subBrokerId || 'SUB-BRK-001'),
-    masterId: String(item.masterId || 'MST-ALPHA-01'),
-    tenantId: String(item.tenantId || 'TNT-001'),
-    kycStatus: (item.kycStatus === 'Verified' || item.kycStatus === 'Pending' || item.kycStatus === 'Rejected')
-      ? item.kycStatus
-      : 'Verified',
-    kycDocuments: Array.isArray(item.kycDocuments) ? item.kycDocuments : ['PAN_Card.pdf'],
-    createdDate: String(item.createdDate || item.createdAt || new Date().toISOString().slice(0, 10)),
-    lastActive: String(item.lastActive || item.updatedAt || 'Just now'),
-    riskLimit: Number(item.riskLimit ?? 500000),
-    isLive: item.isLive !== undefined ? Boolean(item.isLive) : true,
-  };
+      status: (item.status === 'Active' || item.status === 'Inactive' || item.status === 'Suspended')
+        ? item.status
+        : (item.isActive === false ? 'Inactive' : 'Active'),
+      isDemo: item.isDemo !== undefined ? Boolean(item.isDemo) : Boolean(item.accountType === 'demo' || item.type === 'demo'),
+      ledgerBalance: Number(item.ledgerBalance ?? item.balance ?? 0),
+      openPnL: Number(item.openPnL ?? item.openPnl ?? item.pnl ?? 0),
+      openPnl: Number(item.openPnL ?? item.openPnl ?? item.pnl ?? 0),
+      peakLedger: Number(item.peakLedger ?? item.ledgerBalance ?? item.balance ?? 0),
+      marginUsed: Number(item.marginUsed ?? item.margin ?? 0),
+      income: Number(item.income ?? 0),
+      marginAvailable: Number(item.marginAvailable ?? item.availableMargin ?? (item.ledgerBalance ?? item.balance ?? 0)),
+      availableMargin: Number(item.marginAvailable ?? item.availableMargin ?? (item.ledgerBalance ?? item.balance ?? 0)),
+      brokerId: String(item.brokerId || item.broker_id || ''),
+      brokerName: String(item.brokerName || item.broker_name || ''),
+      subBrokerId: String(item.subBrokerId || item.sub_broker_id || ''),
+      subBrokerName: String(item.subBrokerName || item.sub_broker_name || ''),
+      masterId: String(item.masterId || item.master_id || ''),
+      masterName: String(item.masterName || item.master_name || ''),
+      tenantId: String(item.tenantId || item.tenant_id || 'TNT-001'),
+      kycStatus: (item.kycStatus === 'Verified' || item.kycStatus === 'Pending' || item.kycStatus === 'Rejected')
+        ? item.kycStatus
+        : 'Verified',
+      kycDocuments: Array.isArray(item.kycDocuments) ? item.kycDocuments : ['PAN_Card.pdf'],
+      createdDate: String(item.createdDate || item.createdAt || new Date().toISOString().slice(0, 10)),
+      lastActive: String(item.lastActive || item.updatedAt || 'Just now'),
+      riskLimit: Number(item.riskLimit ?? 500000),
+      isLive: item.isLive !== undefined ? Boolean(item.isLive) : true,
+    } as Client;
   });
 }
 
@@ -358,7 +372,7 @@ export const api = {
   },
 
   // Clients
-  async getClients(params?: { q?: string; status?: string; hideDemo?: boolean; accountType?: string }): Promise<Client[]> {
+  async getClients(params?: { q?: string; status?: string; hideDemo?: boolean; accountType?: string; signal?: AbortSignal }): Promise<Client[]> {
     const query = new URLSearchParams();
     if (params?.q) query.set('q', params.q);
     if (params?.status && params.status !== 'All statuses') query.set('status', params.status);
@@ -366,9 +380,9 @@ export const api = {
     if (params?.accountType) query.set('accountType', params.accountType);
 
     const queryString = query.toString() ? `?${query.toString()}` : '';
-    let res = await authenticatedFetch(`/api/clients${queryString}`);
+    let res = await authenticatedFetch(`/api/clients${queryString}`, { signal: params?.signal, timeoutMs: 6000 });
     if (!res.ok) {
-      res = await authenticatedFetch(`/api/admin/clients${queryString}`);
+      res = await authenticatedFetch(`/api/admin/clients${queryString}`, { signal: params?.signal, timeoutMs: 6000 });
     }
     if (!res.ok) {
       throw new Error(`Failed to fetch clients: ${res.statusText}`);
@@ -377,7 +391,7 @@ export const api = {
     return normalizeClients(data);
   },
 
-  async fetchClients(params?: { q?: string; status?: string; hideDemo?: boolean; accountType?: string }): Promise<Client[]> {
+  async fetchClients(params?: { q?: string; status?: string; hideDemo?: boolean; accountType?: string; signal?: AbortSignal }): Promise<Client[]> {
     return this.getClients(params);
   },
 
@@ -402,8 +416,8 @@ export const api = {
   },
 
   // Brokers & Hierarchy Nodes
-  async getHierarchyDownline(): Promise<{ brokers: any[]; subBrokers: any[]; clients: Client[] }> {
-    const res = await authenticatedFetch('/api/hierarchy/downline');
+  async getHierarchyDownline(signal?: AbortSignal): Promise<{ brokers: any[]; subBrokers: any[]; clients: Client[] }> {
+    const res = await authenticatedFetch('/api/hierarchy/downline', { signal, timeoutMs: 6000 });
     if (!res.ok) {
       throw new Error(`Failed to fetch hierarchy downline: ${res.statusText}`);
     }
