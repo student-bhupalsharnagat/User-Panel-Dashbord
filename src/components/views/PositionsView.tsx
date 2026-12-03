@@ -20,98 +20,13 @@ import { api } from '../../services/api';
 import { Position } from '../../types';
 import { parseCleanNumber, liveLtpLookup, safeRound, formatINR } from '../../utils/cleanNumber';
 
-const DEFAULT_FALLBACK_POSITIONS: Position[] = [
-  {
-    id: 'POS-ITC-01',
-    clientId: 'CLI-AARAV-01',
-    clientName: 'Aarav Mehta',
-    instrument: 'ITC',
-    exchange: 'NSE',
-    product: 'MIS',
-    buyQty: 500,
-    sellQty: 0,
-    netQty: 500,
-    avgPrice: 492.50,
-    currentPrice: 498.80,
-    realisedPnL: 0,
-    unrealisedPnL: 3150.00,
-    totalPnL: 3150.00,
-    marginUsed: 49250.00,
-    brokerId: 'BRK-ROHAN-01',
-    subBrokerId: 'SUB-BRK-001',
-    masterId: 'MST-ALPHA-01',
-    tenantId: 'TNT-001',
-  },
-  {
-    id: 'POS-REL-02',
-    clientId: 'CLI-AARAV-01',
-    clientName: 'Aarav Mehta',
-    instrument: 'RELIANCE',
-    exchange: 'NSE',
-    product: 'MIS',
-    buyQty: 100,
-    sellQty: 0,
-    netQty: 100,
-    avgPrice: 2940.00,
-    currentPrice: 2958.50,
-    realisedPnL: 1200.00,
-    unrealisedPnL: 1850.00,
-    totalPnL: 3050.00,
-    marginUsed: 58800.00,
-    brokerId: 'BRK-ROHAN-01',
-    subBrokerId: 'SUB-BRK-001',
-    masterId: 'MST-ALPHA-01',
-    tenantId: 'TNT-001',
-  },
-  {
-    id: 'POS-BN-03',
-    clientId: 'CLI-AARAV-01',
-    clientName: 'Aarav Mehta',
-    instrument: 'BANKNIFTY',
-    exchange: 'NFO',
-    product: 'NRML',
-    buyQty: 30,
-    sellQty: 0,
-    netQty: 30,
-    avgPrice: 48500.00,
-    currentPrice: 48940.00,
-    realisedPnL: 0,
-    unrealisedPnL: 13200.00,
-    totalPnL: 13200.00,
-    marginUsed: 145000.00,
-    brokerId: 'BRK-ROHAN-01',
-    subBrokerId: 'SUB-BRK-001',
-    masterId: 'MST-ALPHA-01',
-    tenantId: 'TNT-001',
-  },
-  {
-    id: 'POS-HDFC-04',
-    clientId: 'CLI-AARAV-01',
-    clientName: 'Aarav Mehta',
-    instrument: 'HDFCBANK',
-    exchange: 'NSE',
-    product: 'CNC',
-    buyQty: 200,
-    sellQty: 0,
-    netQty: 200,
-    avgPrice: 1680.00,
-    currentPrice: 1674.20,
-    realisedPnL: 0,
-    unrealisedPnL: -1160.00,
-    totalPnL: -1160.00,
-    marginUsed: 67200.00,
-    brokerId: 'BRK-ROHAN-01',
-    subBrokerId: 'SUB-BRK-001',
-    masterId: 'MST-ALPHA-01',
-    tenantId: 'TNT-001',
-  },
-];
+const EMPTY_POSITIONS: Position[] = [];
 
-const DEFAULT_FALLBACK_SUMMARY = {
-  totalRealisedPnLL: 0.01,
-  unrealisedPnLL: 0.17,
-  netPnLL: 0.18,
-  marginUtilisedCr: 0.32,
+const EMPTY_SUMMARY = {
+  totalRealisedPnLL: 0,
+  unrealisedPnLL: 0,
+  netPnLL: 0,
+  marginUtilisedCr: 0,
 };
 
 export const PositionsView: React.FC = () => {
@@ -175,8 +90,7 @@ export const PositionsView: React.FC = () => {
         .then((data) => {
           if (!isMounted) return;
           const rawPositions = Array.isArray(data.positions) ? data.positions : [];
-          const activeOnly = rawPositions.filter((p: any) => parseCleanNumber(p.netQty) !== 0);
-          const effectivePositions = activeOnly.length > 0 ? activeOnly : DEFAULT_FALLBACK_POSITIONS;
+          const effectivePositions = rawPositions.filter((p: any) => parseCleanNumber(p.netQty) !== 0);
           const ticks = latestTicksRef.current || {};
           const liveMtmState = livePositionsMtmRef.current || {};
           const ltpMap = marketWatchLtpMapRef.current || {};
@@ -246,15 +160,15 @@ export const PositionsView: React.FC = () => {
             };
           });
           setPositions(merged);
-          setSummary(data.summary || DEFAULT_FALLBACK_SUMMARY);
+          setSummary(data.summary || EMPTY_SUMMARY);
           hasLoadedRef.current = true;
         })
         .catch((err) => {
           if (!isMounted) return;
           console.error('Failed to load positions:', err);
           if (positions.length === 0) {
-            setPositions(DEFAULT_FALLBACK_POSITIONS);
-            setSummary(DEFAULT_FALLBACK_SUMMARY);
+            setPositions(EMPTY_POSITIONS);
+            setSummary(EMPTY_SUMMARY);
           }
         })
         .finally(() => {
@@ -402,9 +316,9 @@ export const PositionsView: React.FC = () => {
 
   const netPnLVal = safeRound(totalRealisedVal + totalUnrealisedVal, 2);
 
-  const marginUtilisedCrVal = positions.length > 0 && computedMargin > 0
+  const marginUtilisedCrVal = positions.length > 0
     ? safeRound(computedMargin / 10000000, 2).toFixed(2)
-    : (summary?.marginUtilisedCr != null ? String(summary.marginUtilisedCr) : '7.28');
+    : (summary?.marginUtilisedCr != null ? safeRound(summary.marginUtilisedCr, 2).toFixed(2) : '0.00');
 
   return (
     <div className="p-3.5 sm:p-5 lg:p-6 space-y-4 sm:space-y-6 max-w-[1600px] mx-auto text-slate-100">

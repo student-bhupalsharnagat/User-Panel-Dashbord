@@ -363,7 +363,10 @@ export function verifyPassword(password: string, hash: string): boolean {
   return hashPassword(password) === hash;
 }
 
-async function dispatchS2SHierarchySync(node: Record<string, any>): Promise<void> {
+export async function dispatchS2SHierarchySync(
+  node: Record<string, any>,
+  options?: { retries?: number; timeoutMs?: number }
+): Promise<{ total: number; succeeded: number; results: Array<{ target: string; ok: boolean; status: number; attempts: number }> }> {
   const path = '/api/internal/v1/hierarchy/sync';
   const roleMap: Record<string, string> = {
     master: 'MASTER',
@@ -385,57 +388,77 @@ async function dispatchS2SHierarchySync(node: Record<string, any>): Promise<void
     timestamp: new Date().toISOString(),
   };
   const bodyStr = JSON.stringify(payload);
-  const targets = Array.from(new Set([
-    ADMIN_PANEL_URL,
-    CENTRAL_ADMIN_URL,
-    'https://admin-dashbord-wxcq.onrender.com',
-    TRADING_PLATFORM_URL,
-    'https://trading-platform-2t6r.onrender.com'
-  ].filter(Boolean))) as string[];
+  const resolvedAdmin = (process.env.ADMIN_PANEL_URL || process.env.CENTRAL_ADMIN_URL || process.env.CENTRAL_ADMIN_BASE_URL || ADMIN_PANEL_URL || 'https://admin-dashbord-wxcq.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
+  const resolvedTp = (process.env.TRADING_PLATFORM_URL || process.env.TRADING_PLATFORM_BASE_URL || TRADING_PLATFORM_URL || 'https://trading-platform-2t6r.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
+  const targets = Array.from(new Set([resolvedAdmin, resolvedTp].filter(Boolean)));
 
   const s2sSecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || INTERNAL_API_SECRET || 'vertex-internal-s2s-secret';
+  const maxRetries = Math.max(0, options?.retries ?? 2);
+  const timeoutMs = Math.max(500, options?.timeoutMs ?? 5000);
 
-  await Promise.allSettled(
+  const settled = await Promise.allSettled(
     targets.map(async (baseUrl) => {
-      const timestamp = Date.now().toString();
-      const canonical = `${timestamp}.${bodyStr}`;
-      const canonicalWithMethod = `${timestamp}.POST.${path}.${bodyStr}`;
-      const signature = crypto.createHmac('sha256', s2sSecret).update(canonical).digest('hex');
-      const signatureMethod = crypto.createHmac('sha256', s2sSecret).update(canonicalWithMethod).digest('hex');
-      const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000); // 15-second timeout for Render cold starts
-      try {
-        const res = await fetch(`${baseUrl}${path}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-internal-signature': signature,
-            'x-s2s-signature': signature,
-            'x-signature-sha256': signatureMethod,
-            'x-internal-secret': s2sSecret,
-            'x-internal-timestamp': timestamp,
-            'x-timestamp': timestamp,
-            'x-internal-nonce': nonce,
-            'x-nonce': nonce,
-            'x-tenant-id': String(node.tenantId || DEFAULT_TENANT_ID),
-          },
-          body: bodyStr,
-          signal: controller.signal,
-        });
-        const respText = await res.text().catch(() => '');
-        if (!res.ok) {
-          console.error(`[S2S Hierarchy Sync] Target ${baseUrl}${path} responded with HTTP ${res.status}: ${respText}`);
-        } else {
-          console.log(`[S2S Hierarchy Sync] Target ${baseUrl}${path} successfully synced node ${node.id} with HTTP ${res.status}: ${respText.slice(0, 100)}`);
+      let lastStatus = 0;
+      let attempts = 0;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        attempts = attempt + 1;
+        const timestamp = Date.now().toString();
+        const canonicalWithMethod = `${timestamp}.POST.${path}.${bodyStr}`;
+        const signature = crypto.createHmac('sha256', s2sSecret).update(canonicalWithMethod).digest('hex');
+        const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(`${baseUrl}${path}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-internal-signature': signature,
+              'x-s2s-signature': signature,
+              'x-signature-sha256': signature,
+              'x-internal-secret': s2sSecret,
+              'x-internal-timestamp': timestamp,
+              'x-timestamp': timestamp,
+              'x-internal-nonce': nonce,
+              'x-nonce': nonce,
+              'x-tenant-id': String(node.tenantId || DEFAULT_TENANT_ID),
+            },
+            body: bodyStr,
+            signal: controller.signal,
+          });
+          lastStatus = res.status;
+          const respText = await res.text().catch(() => '');
+          if (res.ok) {
+            console.log(`[S2S Hierarchy Sync] Target ${baseUrl}${path} successfully synced node ${node.id} with HTTP ${res.status} (attempt ${attempts}): ${respText.slice(0, 100)}`);
+            return { target: baseUrl, ok: true, status: res.status, attempts };
+          }
+          console.error(`[S2S Hierarchy Sync] Target ${baseUrl}${path} responded with HTTP ${res.status} (attempt ${attempts}): ${respText}`);
+          if (res.status < 500 && res.status !== 429) {
+            break;
+          }
+        } catch (err: any) {
+          console.error(`[S2S Hierarchy Sync] Error dispatching to ${baseUrl}${path} (attempt ${attempts}):`, err?.message || err);
+        } finally {
+          clearTimeout(timer);
         }
-      } catch (err: any) {
-        console.error(`[S2S Hierarchy Sync] Error dispatching to ${baseUrl}${path}:`, err?.message || err);
-      } finally {
-        clearTimeout(timer);
+        if (attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(1000, 150 * Math.pow(2, attempt))));
+        }
       }
+      return { target: baseUrl, ok: false, status: lastStatus, attempts };
     })
   );
+
+  const results = settled.map((r, idx) =>
+    r.status === 'fulfilled'
+      ? r.value
+      : { target: targets[idx], ok: false, status: 0, attempts: maxRetries + 1 }
+  );
+  return {
+    total: results.length,
+    succeeded: results.filter(r => r.ok).length,
+    results,
+  };
 }
 
 // ==========================================
@@ -1518,11 +1541,15 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       } else if (hasLiveBal) {
         match.marginAvailable = Number(rawBal) + (match.openPnL || 0) - (match.marginUsed || 0);
       }
-      if (item.openPnL !== undefined && item.openPnL !== 0) {
-        match.openPnL = item.openPnL;
+      if (!isAuthoritativeAdmin && item.openPnL !== undefined && item.openPnL !== null) {
+        match.openPnL = Number(item.openPnL) || 0;
+      } else if (item.openPnL !== undefined && item.openPnL !== 0 && !match.isLive) {
+        match.openPnL = Number(item.openPnL);
       }
-      if (item.marginUsed !== undefined && item.marginUsed !== 0) {
-        match.marginUsed = item.marginUsed;
+      if (!isAuthoritativeAdmin && item.marginUsed !== undefined && item.marginUsed !== null) {
+        match.marginUsed = Number(item.marginUsed) || 0;
+      } else if (item.marginUsed !== undefined && item.marginUsed !== 0 && !match.isLive) {
+        match.marginUsed = Number(item.marginUsed);
       }
 
       // Hierarchy source of truth: Admin records overwrite hierarchy fields; non-Admin only fills missing fields
@@ -1557,9 +1584,6 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         match.ledgerBalance = localMatch.ledgerBalance;
         match.peakLedger = localMatch.peakLedger;
         match.marginAvailable = localMatch.marginAvailable;
-      }
-      if (item.openPnL !== 0) {
-        match.openPnL = item.openPnL;
       }
 
       if (item.status === 'Active') {
@@ -2029,10 +2053,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         (c.userId ? pnlByClient.get(c.userId.toLowerCase()) : null) ||
         pnlByClient.get(c.name.toLowerCase()) ||
         (c.clientCode ? pnlByClient.get(c.clientCode.toLowerCase()) : null);
-      if (m) {
-        c.openPnL = Number(m.pnl.toFixed(2));
-        c.marginUsed = Number(m.margin.toFixed(2));
-      }
+      c.openPnL = m ? Number(m.pnl.toFixed(2)) : 0;
+      c.marginUsed = m ? Number(m.margin.toFixed(2)) : 0;
       c.balance = c.ledgerBalance;
       c.marginAvailable = Number(((c.ledgerBalance || 0) + (c.openPnL || 0) - (c.marginUsed || 0)).toFixed(2));
     });
@@ -2110,19 +2132,21 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     return null;
   }
 
-  // Background initial probe and sync
-  setTimeout(async () => {
-    await probeUpstreamTradingPlatform().catch(() => { });
-    await probeUpstreamCentralAdmin().catch(() => { });
-    await syncUpstreamMarketInstruments().catch(() => { });
-    await syncAuthoritativeData().catch(() => { });
-  }, 500);
+  // Background initial probe and periodic sync (skipped when embedded via SKIP_SERVER_START=true)
+  if (process.env.SKIP_SERVER_START !== 'true') {
+    setTimeout(async () => {
+      await probeUpstreamTradingPlatform().catch(() => { });
+      await probeUpstreamCentralAdmin().catch(() => { });
+      await syncUpstreamMarketInstruments().catch(() => { });
+      await syncAuthoritativeData().catch(() => { });
+    }, 500).unref?.();
 
-  // Continuous background sync every 5 seconds (unconditionally, even if initial probe was OFFLINE)
-  setInterval(async () => {
-    await syncUpstreamMarketInstruments().catch(() => { });
-    await syncAuthoritativeData().catch(() => { });
-  }, 5000);
+    // Continuous background sync every 5 seconds (unconditionally, even if initial probe was OFFLINE)
+    setInterval(async () => {
+      await syncUpstreamMarketInstruments().catch(() => { });
+      await syncAuthoritativeData().catch(() => { });
+    }, 5000).unref?.();
+  }
 
   // ==========================================
   // IDEMPOTENCY CACHE & OUTBOX
@@ -2249,10 +2273,10 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         return false;
       }
     });
-  }, 15000);
+  }, 15000).unref?.();
 
   // In development or demo mode, tick market instruments with controlled realistic variations (fallback only)
-  if (APP_ENV !== 'production') {
+  if (APP_ENV !== 'production' && process.env.SKIP_SERVER_START !== 'true') {
     setInterval(() => {
       // If upstream WebSocket is connected and streaming live ticks, skip synthetic variations
       if (tradingPlatformClient.getStatus().wsConnected) {
@@ -2287,7 +2311,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
           ask: target.ask,
         });
       }
-    }, 3500);
+    }, 3500).unref?.();
   }
 
   // ==========================================
@@ -3791,27 +3815,68 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
           const cid = String(o.clientId || (o as any).userId || '').trim().toLowerCase();
           return (cid && scopedClientKeysForQueue.has(cid)) || filterByHierarchy([o], user).length > 0;
         });
-      const hasData = scopedClientsForQueue.length > 0 || scopedOrdersForQueue.length > 0 || user.role === 'super_admin';
+      const scopedFundsForMetrics = fundTransactions
+        .filter(f => !isDummyRecord(f))
+        .filter(f => {
+          const cid = String(f.clientId || (f as any).userId || '').trim().toLowerCase();
+          return (cid && scopedClientKeysForQueue.has(cid)) || filterByHierarchy([f], user).length > 0;
+        });
 
-      const dates = ['16 Apr', '17 Apr', '18 Apr', '19 Apr', '20 Apr', '21 Apr', '22 Apr'];
-      const turnoverTrend = hasData ? [
-        { date: '16 Apr', turnoverCr: 182.4, volume: 5120000 },
-        { date: '17 Apr', turnoverCr: 215.1, volume: 6420000 },
-        { date: '18 Apr', turnoverCr: 198.8, volume: 5890000 },
-        { date: '19 Apr', turnoverCr: 278.4, volume: 8210000 },
-        { date: '20 Apr', turnoverCr: 232.0, volume: 7100000 },
-        { date: '21 Apr', turnoverCr: 310.6, volume: 9400000 },
-        { date: '22 Apr', turnoverCr: 248.6, volume: 7600000 },
-      ] : dates.map(d => ({ date: d, turnoverCr: 0, volume: 0 }));
+      const parseRecordDayKey = (rawDate: any): string | null => {
+        if (!rawDate) return null;
+        const s = String(rawDate).trim();
+        if (!s || /today|just now/i.test(s)) return new Date().toISOString().slice(0, 10);
+        if (/yesterday/i.test(s)) return new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+        const parsed = new Date(s);
+        return !isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : null;
+      };
 
-      const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-      const accountActivity = hasData ? [
-        { day: 'Mon', depositsCr: 3.4, withdrawalsCr: 1.8 },
-        { day: 'Tue', depositsCr: 4.1, withdrawalsCr: 2.1 },
-        { day: 'Wed', depositsCr: 2.9, withdrawalsCr: 1.5 },
-        { day: 'Thu', depositsCr: 5.2, withdrawalsCr: 2.4 },
-        { day: 'Fri', depositsCr: 4.82, withdrawalsCr: 2.16 },
-      ] : days.map(day => ({ day, depositsCr: 0, withdrawalsCr: 0 }));
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const turnoverBuckets = Array.from({ length: 7 }, (_, i) => {
+        const d = new Date(Date.now() - (6 - i) * 86400000);
+        return {
+          key: d.toISOString().slice(0, 10),
+          date: d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }),
+          turnover: 0,
+          volume: 0,
+        };
+      });
+      for (const o of scopedOrdersForQueue) {
+        const dayKey = parseRecordDayKey((o as any).createdAt || o.created) || todayStr;
+        const bucket = turnoverBuckets.find(b => b.key === dayKey) || turnoverBuckets[turnoverBuckets.length - 1];
+        const qty = Number(o.quantity) || 0;
+        const px = typeof o.orderPrice === 'number' ? o.orderPrice : (Number(o.avgPrice) || 0);
+        bucket.turnover += px * qty;
+        bucket.volume += qty;
+      }
+      const turnoverTrend = turnoverBuckets.map(b => ({
+        date: b.date,
+        turnoverCr: Number((b.turnover / 10000000).toFixed(4)),
+        volume: Math.round(b.volume),
+      }));
+
+      const activityBuckets = Array.from({ length: 5 }, (_, i) => {
+        const d = new Date(Date.now() - (4 - i) * 86400000);
+        return {
+          key: d.toISOString().slice(0, 10),
+          day: d.toLocaleDateString('en-US', { weekday: 'short' }),
+          deposits: 0,
+          withdrawals: 0,
+        };
+      });
+      for (const f of scopedFundsForMetrics) {
+        if (f.status !== 'Approved' && f.status !== 'Completed') continue;
+        const dayKey = parseRecordDayKey((f as any).createdAt || f.requestDate) || todayStr;
+        const bucket = activityBuckets.find(b => b.key === dayKey) || activityBuckets[activityBuckets.length - 1];
+        const amt = Number(f.amount) || 0;
+        if (f.type === 'Deposit') bucket.deposits += amt;
+        else if (f.type === 'Withdrawal') bucket.withdrawals += amt;
+      }
+      const accountActivity = activityBuckets.map(b => ({
+        day: b.day,
+        depositsCr: Number((b.deposits / 10000000).toFixed(4)),
+        withdrawalsCr: Number((b.withdrawals / 10000000).toFixed(4)),
+      }));
       const pendingKycCount = scopedClientsForQueue.filter(c => c.kycStatus === 'Pending').length;
       const orderExceptionsCount = scopedOrdersForQueue.filter(o => o.status === 'Rejected' || o.status === 'Cancelled').length;
 
@@ -3887,21 +3952,28 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       createdAt: new Date().toISOString(),
     };
 
+    if (isUsingPostgres()) {
+      try {
+        await dbRepo.insertAccount(newMasterAccount);
+      } catch (dbErr: any) {
+        console.error('[DB] Failed to persist master in PostgreSQL:', dbErr.message);
+        return res.status(500).json({ success: false, message: 'Database persistence failed while creating master.' });
+      }
+    }
+
     const existingIdx = userAccounts.findIndex(u => u.email.toLowerCase() === newMasterAccount.email || u.id === newMasterAccount.id);
     if (existingIdx !== -1) {
       userAccounts[existingIdx] = newMasterAccount;
     } else {
       userAccounts.push(newMasterAccount);
     }
-
-    if (isUsingPostgres()) {
-      await dbRepo.insertAccount(newMasterAccount).catch(console.warn);
-    } else {
+    if (!isUsingPostgres()) {
       savePersistence();
     }
+    tradingPlatformClient.clearCache();
 
-    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
-    await dispatchS2SHierarchySync({
+    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform (retries continue if cold-starting)
+    const masterSyncPromise = dispatchS2SHierarchySync({
       action: 'UPSERT',
       nodeType: 'master',
       type: 'master',
@@ -3920,6 +3992,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       commissionShare: commissionShare ?? 20,
       status: 'ACTIVE',
     }).catch((e: any) => console.warn('[AddMaster S2S] Admin-Dashbord sync notice:', e.message));
+    await Promise.race([masterSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -3990,21 +4063,28 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       createdAt: new Date().toISOString(),
     };
 
+    if (isUsingPostgres()) {
+      try {
+        await dbRepo.insertAccount(newBrokerAccount);
+      } catch (dbErr: any) {
+        console.error('[DB] Failed to persist broker in PostgreSQL:', dbErr.message);
+        return res.status(500).json({ success: false, message: 'Database persistence failed while creating broker.' });
+      }
+    }
+
     const existingIdx = userAccounts.findIndex(u => u.email.toLowerCase() === newBrokerAccount.email || u.id === newBrokerAccount.id);
     if (existingIdx !== -1) {
       userAccounts[existingIdx] = newBrokerAccount;
     } else {
       userAccounts.push(newBrokerAccount);
     }
-
-    if (isUsingPostgres()) {
-      await dbRepo.insertAccount(newBrokerAccount).catch(console.warn);
-    } else {
+    if (!isUsingPostgres()) {
       savePersistence();
     }
+    tradingPlatformClient.clearCache();
 
-    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
-    await dispatchS2SHierarchySync({
+    // Authoritative dual S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
+    const brokerSyncPromise = dispatchS2SHierarchySync({
       action: 'UPSERT',
       nodeType: 'broker',
       type: 'broker',
@@ -4025,29 +4105,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       commissionShare: commissionRate ?? markup ?? 12,
       status: 'ACTIVE',
     }).catch((e: any) => console.warn('[AddBroker S2S] Admin-Dashbord sync notice:', e.message));
-
-    tradingPlatformClient.s2sRequest({
-      method: 'POST',
-      path: '/api/internal/v1/hierarchy/sync',
-      tenantId: user.tenantId || DEFAULT_TENANT_ID,
-      body: {
-        type: 'broker',
-        nodeType: 'broker',
-        id: newBrokerId,
-        brokerId: newBrokerId,
-        name: brokerName,
-        fullName: brokerName,
-        email,
-        phone,
-        password: password || 'Password@123',
-        passwordHash,
-        masterId: assignedMasterId,
-        tenantId: user.tenantId || DEFAULT_TENANT_ID,
-        commissionRate: commissionRate ?? markup ?? 12,
-        commissionShare: commissionRate ?? markup ?? 12,
-        status: 'active',
-      },
-    }).catch((e: any) => console.warn('[AddBroker S2S] Upstream sync notice:', e.message));
+    await Promise.race([brokerSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -4120,21 +4178,28 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       createdAt: new Date().toISOString(),
     };
 
+    if (isUsingPostgres()) {
+      try {
+        await dbRepo.insertAccount(newSubBrokerAccount);
+      } catch (dbErr: any) {
+        console.error('[DB] Failed to persist sub-broker in PostgreSQL:', dbErr.message);
+        return res.status(500).json({ success: false, message: 'Database persistence failed while creating sub-broker.' });
+      }
+    }
+
     const existingIdx = userAccounts.findIndex(u => u.email.toLowerCase() === newSubBrokerAccount.email || u.id === newSubBrokerAccount.id);
     if (existingIdx !== -1) {
       userAccounts[existingIdx] = newSubBrokerAccount;
     } else {
       userAccounts.push(newSubBrokerAccount);
     }
-
-    if (isUsingPostgres()) {
-      await dbRepo.insertAccount(newSubBrokerAccount).catch(console.warn);
-    } else {
+    if (!isUsingPostgres()) {
       savePersistence();
     }
+    tradingPlatformClient.clearCache();
 
-    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
-    await dispatchS2SHierarchySync({
+    // Authoritative dual S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
+    const subBrokerSyncPromise = dispatchS2SHierarchySync({
       action: 'UPSERT',
       nodeType: 'sub_broker',
       type: 'sub_broker',
@@ -4156,30 +4221,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       commissionShare: commissionRate ?? markup ?? 8,
       status: 'ACTIVE',
     }).catch((e: any) => console.warn('[AddSubBroker S2S] Admin-Dashbord sync notice:', e.message));
-
-    tradingPlatformClient.s2sRequest({
-      method: 'POST',
-      path: '/api/internal/v1/hierarchy/sync',
-      tenantId: user.tenantId || DEFAULT_TENANT_ID,
-      body: {
-        type: 'sub_broker',
-        nodeType: 'sub_broker',
-        id: newSubBrokerId,
-        subBrokerId: newSubBrokerId,
-        name: subBrokerName,
-        fullName: subBrokerName,
-        email,
-        phone,
-        password: password || 'Password@123',
-        passwordHash,
-        brokerId: assignedBrokerId,
-        masterId: assignedMasterId,
-        tenantId: user.tenantId || DEFAULT_TENANT_ID,
-        commissionRate: commissionRate ?? markup ?? 8,
-        commissionShare: commissionRate ?? markup ?? 8,
-        status: 'active',
-      },
-    }).catch((e: any) => console.warn('[AddSubBroker S2S] Upstream sync notice:', e.message));
+    await Promise.race([subBrokerSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -4844,18 +4886,10 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       riskLimit: margin > 0 ? margin * 2 : 500000,
     };
 
-    clients.unshift(newClient);
-    persistentLocalClients.set(newClient.id, newClient);
-    if (isUsingPostgres()) {
-      dbRepo.insertClient(newClient).catch(e => console.error('[DB] Failed to insert client in PostgreSQL:', e.message));
-    } else {
-      savePersistence();
-    }
-
-    // Provision user login account in userAccounts & PostgreSQL
+    // Provision user login account with bcrypt hash and persist both client + auth account in PostgreSQL first
     const defaultPassword = req.body.password || 'Password@123';
     const bcryptPasswordHash = hashPasswordBcrypt(defaultPassword);
-    const clientAccount: UserAccount = {
+    const clientAccount: UserAccount & { masterName?: string; brokerName?: string; subBrokerName?: string } = {
       id: newId,
       userId: newId,
       name,
@@ -4865,26 +4899,47 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       role: 'trader_client',
       roleTitle: 'Trader Client',
       brokerId: assignedBrokerId,
+      brokerName: assignedBrokerName,
       subBrokerId: assignedSubBrokerId || undefined,
+      subBrokerName: assignedSubBrokerName || undefined,
       masterId: assignedMasterId || undefined,
+      masterName: assignedMasterName || undefined,
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       organization: newClient.brokerName,
       pan: panClean,
       createdAt: new Date().toISOString(),
     };
-    userAccounts.push(clientAccount);
+
     if (isUsingPostgres()) {
-      await dbRepo.insertAccount(clientAccount).catch(() => { });
+      try {
+        await dbRepo.insertClient(newClient);
+        await dbRepo.insertAccount(clientAccount);
+      } catch (dbErr: any) {
+        console.error('[DB] Failed to persist new client in PostgreSQL:', dbErr.message);
+        return res.status(500).json({ success: false, message: 'Database persistence failed while creating client.' });
+      }
     }
 
-    // Authoritative S2S sync to Trading Platform
-    tradingPlatformClient.s2sRequest({
+    clients.unshift(newClient);
+    persistentLocalClients.set(newClient.id, newClient);
+    userAccounts.push(clientAccount);
+    if (!isUsingPostgres()) {
+      savePersistence();
+    }
+    tradingPlatformClient.clearCache();
+
+    // Authoritative dual S2S sync to Trading Platform and Admin-Dashbord (retries continue in background if cold-starting)
+    const tpClientCreatePromise = tradingPlatformClient.s2sRequest({
       method: 'POST',
       path: '/api/internal/v1/trading/clients',
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       body: {
+        id: newClient.id,
+        userId: newClient.id,
+        clientCode: newClient.clientCode || newClient.id,
         fullName: name,
-        email,
+        name,
+        email: newClient.email,
         phone: formattedPhone,
         pan: panClean,
         password: defaultPassword,
@@ -4901,8 +4956,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       },
     }).catch((e: any) => console.warn('[AddClient S2S] Upstream sync notice:', e.message));
 
-    // Authoritative dual S2S sync to Central Admin (Admin-Dashbord) and Trading Platform
-    await dispatchS2SHierarchySync({
+    const hierarchySyncPromise = dispatchS2SHierarchySync({
       action: 'UPSERT',
       nodeType: 'client',
       type: 'client',
@@ -4930,6 +4984,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       isDemo: newClient.isDemo,
       status: 'ACTIVE',
     }).catch((e: any) => console.warn('[AddClient S2S] Admin-Dashbord sync notice:', e.message));
+
+    await Promise.race([
+      Promise.allSettled([tpClientCreatePromise, hierarchySyncPromise]),
+      new Promise(resolve => setTimeout(resolve, 2500)),
+    ]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -5493,10 +5552,12 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     // Actively fetch live authoritative positions from Trading Platform
     try {
       const livePosRes = await tradingPlatformClient.fetchAllLivePositions(user.tenantId);
-      if (livePosRes.success && Array.isArray(livePosRes.positions) && livePosRes.positions.length > 0) {
+      if (livePosRes.success && Array.isArray(livePosRes.positions)) {
+        const livePosIds = new Set<string>();
         livePosRes.positions.forEach((remotePos: any) => {
           const symbol = String(remotePos.symbol || remotePos.instrument || 'RELIANCE').trim();
           const posId = String(remotePos.id || remotePos.positionId || `POS-${symbol}`).trim();
+          livePosIds.add(posId);
           const { clientId, clientName } = resolveClientForRecord(
             remotePos.clientId || remotePos.userId || remotePos.user_id || remotePos.client_id || remotePos.clientCode,
             remotePos.clientName || remotePos.client_name,
@@ -5562,9 +5623,17 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
           if (isDummyRecord(posObj)) return;
 
           if (match) {
-            Object.assign(match, posObj);
+            Object.assign(match, posObj, { isLive: true });
           } else {
-            positions.unshift(posObj);
+            positions.unshift(Object.assign(posObj, { isLive: true }));
+          }
+        });
+        // Clear stale upstream open positions that were closed/squared-off on Trading Platform
+        positions.forEach((p: any) => {
+          if (p.isLive && !livePosIds.has(p.id) && p.netQty !== 0) {
+            p.netQty = 0;
+            p.unrealisedPnL = 0;
+            p.marginUsed = 0;
           }
         });
       }
@@ -7188,6 +7257,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       }
     });
   }
+
+  export { app };
 
   if (process.env.SKIP_SERVER_START !== 'true') {
     startServer().catch((err) => {

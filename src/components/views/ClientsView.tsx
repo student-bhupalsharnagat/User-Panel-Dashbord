@@ -416,9 +416,17 @@ export const ClientsView: React.FC = () => {
                     <td className={`${cellPad} font-sans font-semibold text-slate-200`}>
                       <div className="flex flex-col min-w-0">
                         <span className="truncate">{partner.name}</span>
-                        {activeDirectoryTab === 'subBrokers' && (partner.brokerName || partner.brokerId) && (
+                        {activeDirectoryTab === 'brokers' && (partner.masterName || partner.masterId) && (
                           <span className="text-[10px] font-normal text-slate-400 truncate">
-                            Broker: {partner.brokerName || partner.brokerId}
+                            Master: {partner.masterName || partner.masterId}
+                          </span>
+                        )}
+                        {activeDirectoryTab === 'subBrokers' && (partner.masterName || partner.masterId || partner.brokerName || partner.brokerId) && (
+                          <span className="text-[10px] font-normal text-slate-400 truncate">
+                            {[
+                              (partner.masterName || partner.masterId) ? `Master: ${partner.masterName || partner.masterId}` : null,
+                              (partner.brokerName || partner.brokerId) ? `Broker: ${partner.brokerName || partner.brokerId}` : null,
+                            ].filter(Boolean).join(' · ')}
                           </span>
                         )}
                       </div>

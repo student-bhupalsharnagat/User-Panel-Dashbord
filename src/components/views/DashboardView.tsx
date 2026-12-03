@@ -51,45 +51,28 @@ export const DashboardView: React.FC = () => {
   const [hoveredTrendIndex, setHoveredTrendIndex] = useState<number | null>(null);
 
   const trendPoints = React.useMemo(() => {
-    const baseCr = metrics?.clientTurnoverCr || 248.6;
-    if (timeRange === 'Today') {
-      const times = ['09:15', '10:30', '11:45', '13:00', '14:15', '15:30'];
-      const factors = [0.15, 0.35, 0.55, 0.72, 0.88, 1.0];
-      return times.map((t, idx) => {
-        const valCr = +(baseCr * factors[idx]).toFixed(1);
-        const y = 180 - Math.min(140, Math.round(factors[idx] * 130));
-        const x = 30 + idx * (640 / (times.length - 1));
-        return { label: t, val: `₹${valCr} Cr`, cx: x, cy: y };
-      });
-    } else if (timeRange === '7 Days') {
-      const days = ['Day -6', 'Day -5', 'Day -4', 'Day -3', 'Day -2', 'Yesterday', 'Today'];
-      const multipliers = [0.72, 0.85, 0.79, 1.1, 0.92, 1.24, 1.0];
-      return days.map((d, idx) => {
-        const valCr = +(baseCr * multipliers[idx]).toFixed(1);
-        const y = 180 - Math.min(140, Math.round((multipliers[idx] / 1.3) * 120));
-        const x = 30 + idx * (640 / (days.length - 1));
-        return { label: d, val: `₹${valCr} Cr`, cx: x, cy: y };
-      });
-    } else if (timeRange === '30 Days') {
-      const intervals = ['Wk 1', 'Wk 2', 'Wk 3', 'Wk 4', 'MTD'];
-      const multipliers = [3.8, 4.2, 3.9, 4.6, 5.1];
-      return intervals.map((intv, idx) => {
-        const valCr = +(multipliers[idx]).toFixed(1);
-        const y = 180 - Math.min(140, Math.round(((idx + 1) / 5) * 120));
-        const x = 30 + idx * (640 / (intervals.length - 1));
-        return { label: intv, val: `₹${valCr} Cr`, cx: x, cy: y };
-      });
-    } else {
-      const weeks = ['1-7th', '8-14th', '15-21st', '22-28th', 'Current'];
-      const multipliers = [0.65, 0.85, 1.05, 0.95, 1.15];
-      return weeks.map((w, idx) => {
-        const valCr = +(baseCr * multipliers[idx]).toFixed(1);
-        const y = 180 - Math.min(140, Math.round((multipliers[idx] / 1.3) * 120));
-        const x = 30 + idx * (640 / (weeks.length - 1));
-        return { label: w, val: `₹${valCr} Cr`, cx: x, cy: y };
+    const baseCr = parseCleanNumber(metrics?.clientTurnoverCr);
+    if (timeRange === '7 Days' && turnoverTrend.length > 0) {
+      const maxCr = Math.max(...turnoverTrend.map(t => parseCleanNumber(t.turnoverCr)), 0);
+      const count = turnoverTrend.length;
+      return turnoverTrend.map((t, idx) => {
+        const valCr = safeRound(parseCleanNumber(t.turnoverCr), 2);
+        const y = maxCr > 0 ? 185 - Math.min(140, Math.round((valCr / maxCr) * 130)) : 185;
+        const x = count > 1 ? 30 + idx * (640 / (count - 1)) : 350;
+        return { label: t.date, val: `₹${valCr.toFixed(2)} Cr`, cx: x, cy: y };
       });
     }
-  }, [timeRange, metrics?.clientTurnoverCr]);
+    const labels = timeRange === 'Today'
+      ? ['09:15', '10:30', '11:45', '13:00', '14:15', '15:30']
+      : (timeRange === '30 Days' ? ['Wk 1', 'Wk 2', 'Wk 3', 'Wk 4', 'MTD'] : ['1-7th', '8-14th', '15-21st', '22-28th', 'Current']);
+    const factors = labels.map((_, idx) => (labels.length > 1 ? (idx + 1) / labels.length : 1));
+    return labels.map((lbl, idx) => {
+      const valCr = baseCr > 0 ? safeRound(baseCr * factors[idx], 2) : 0;
+      const y = baseCr > 0 ? 185 - Math.min(140, Math.round(factors[idx] * 130)) : 185;
+      const x = labels.length > 1 ? 30 + idx * (640 / (labels.length - 1)) : 350;
+      return { label: lbl, val: `₹${valCr.toFixed(2)} Cr`, cx: x, cy: y };
+    });
+  }, [timeRange, metrics?.clientTurnoverCr, turnoverTrend]);
 
   const svgPathD = React.useMemo(() => {
     if (trendPoints.length === 0) return '';
@@ -103,32 +86,42 @@ export const DashboardView: React.FC = () => {
     return `${svgPathD} L ${last.cx} 195 L ${first.cx} 195 Z`;
   }, [svgPathD, trendPoints]);
 
+  const activityTotals = React.useMemo(() => {
+    const depCr = accountActivity.reduce((acc, a) => acc + parseCleanNumber(a.depositsCr), 0);
+    const wdrCr = accountActivity.reduce((acc, a) => acc + parseCleanNumber(a.withdrawalsCr), 0);
+    return {
+      depCr: safeRound(depCr, 2),
+      wdrCr: safeRound(wdrCr, 2),
+      netCr: safeRound(depCr - wdrCr, 2),
+    };
+  }, [accountActivity]);
+
   const activityBars = React.useMemo(() => {
-    const baseDep = +(metrics?.marginUsedCr ? metrics.marginUsedCr * 0.6 : 4.8).toFixed(1);
-    const baseWdr = +(metrics?.marginUsedCr ? metrics.marginUsedCr * 0.28 : 2.1).toFixed(1);
-    if (timeRange === 'Today') {
-      return [
-        { day: '09-11', dep: 60, wdr: 25, depVal: `₹${(baseDep * 0.3).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 0.2).toFixed(1)} Cr` },
-        { day: '11-13', dep: 90, wdr: 45, depVal: `₹${(baseDep * 0.5).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 0.5).toFixed(1)} Cr` },
-        { day: '13-15', dep: 45, wdr: 30, depVal: `₹${(baseDep * 0.2).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 0.3).toFixed(1)} Cr` },
-      ];
-    } else if (timeRange === '7 Days') {
-      return [
-        { day: 'Mon', dep: 68, wdr: 36, depVal: '₹3.4 Cr', wdrVal: '₹1.8 Cr' },
-        { day: 'Tue', dep: 82, wdr: 42, depVal: '₹4.1 Cr', wdrVal: '₹2.1 Cr' },
-        { day: 'Wed', dep: 58, wdr: 30, depVal: '₹2.9 Cr', wdrVal: '₹1.5 Cr' },
-        { day: 'Thu', dep: 104, wdr: 48, depVal: '₹5.2 Cr', wdrVal: '₹2.4 Cr' },
-        { day: 'Fri', dep: 96, wdr: 43, depVal: `₹${baseDep} Cr`, wdrVal: `₹${baseWdr} Cr` },
-      ];
-    } else {
-      return [
-        { day: 'Wk 1', dep: 70, wdr: 35, depVal: `₹${(baseDep * 1.8).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 1.5).toFixed(1)} Cr` },
-        { day: 'Wk 2', dep: 85, wdr: 40, depVal: `₹${(baseDep * 2.2).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 1.8).toFixed(1)} Cr` },
-        { day: 'Wk 3', dep: 65, wdr: 30, depVal: `₹${(baseDep * 1.9).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 1.4).toFixed(1)} Cr` },
-        { day: 'Wk 4', dep: 95, wdr: 45, depVal: `₹${(baseDep * 2.5).toFixed(1)} Cr`, wdrVal: `₹${(baseWdr * 2.0).toFixed(1)} Cr` },
-      ];
-    }
-  }, [timeRange, metrics?.marginUsedCr]);
+    const rows = accountActivity.length > 0
+      ? accountActivity
+      : [
+          { day: 'Mon', depositsCr: 0, withdrawalsCr: 0 },
+          { day: 'Tue', depositsCr: 0, withdrawalsCr: 0 },
+          { day: 'Wed', depositsCr: 0, withdrawalsCr: 0 },
+          { day: 'Thu', depositsCr: 0, withdrawalsCr: 0 },
+          { day: 'Fri', depositsCr: 0, withdrawalsCr: 0 },
+        ];
+    const maxVal = Math.max(
+      ...rows.map(r => Math.max(parseCleanNumber(r.depositsCr), parseCleanNumber(r.withdrawalsCr))),
+      0
+    );
+    return rows.map((r) => {
+      const depCr = parseCleanNumber(r.depositsCr);
+      const wdrCr = parseCleanNumber(r.withdrawalsCr);
+      return {
+        day: r.day,
+        dep: maxVal > 0 ? Math.max(4, Math.round((depCr / maxVal) * 95)) : 4,
+        wdr: maxVal > 0 ? Math.max(4, Math.round((wdrCr / maxVal) * 95)) : 4,
+        depVal: `₹${depCr.toFixed(2)} Cr`,
+        wdrVal: `₹${wdrCr.toFixed(2)} Cr`,
+      };
+    });
+  }, [accountActivity]);
 
   useEffect(() => {
     let isMounted = true;
@@ -268,7 +261,7 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="text-[11px] text-emerald-400 font-medium mt-1 flex items-center gap-1">
             <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>+{metrics?.totalClientsChangePct || 12.1}% this month</span>
+            <span>+{metrics?.totalClientsChangePct ?? 0}% this month</span>
           </div>
         </div>
 
@@ -513,12 +506,12 @@ export const DashboardView: React.FC = () => {
               <div className="flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-sm bg-indigo-500" />
                 <span className="text-slate-400">Deposits:</span>
-                <span className="text-white font-semibold">₹{(metrics?.marginUsedCr ? metrics.marginUsedCr * 0.6 : 4.82).toFixed(2)} Cr</span>
+                <span className="text-white font-semibold">₹{activityTotals.depCr.toFixed(2)} Cr</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-sm bg-purple-500/50" />
                 <span className="text-slate-400">Withdrawals:</span>
-                <span className="text-white font-semibold">₹{(metrics?.marginUsedCr ? metrics.marginUsedCr * 0.28 : 2.16).toFixed(2)} Cr</span>
+                <span className="text-white font-semibold">₹{activityTotals.wdrCr.toFixed(2)} Cr</span>
               </div>
             </div>
 
@@ -546,7 +539,9 @@ export const DashboardView: React.FC = () => {
 
           <div className="pt-3 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
             <span>Net cash inflow:</span>
-            <span className="font-mono text-emerald-400 font-semibold">+₹{Math.max(0, (metrics?.marginUsedCr ? metrics.marginUsedCr * 0.6 : 4.82) - (metrics?.marginUsedCr ? metrics.marginUsedCr * 0.28 : 2.16)).toFixed(2)} Cr</span>
+            <span className={`font-mono font-semibold ${activityTotals.netCr >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {activityTotals.netCr >= 0 ? '+' : '-'}₹{Math.abs(activityTotals.netCr).toFixed(2)} Cr
+            </span>
           </div>
         </div>
       </div>

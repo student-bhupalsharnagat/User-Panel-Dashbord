@@ -223,9 +223,9 @@ export async function initDatabase(appEnv: string = 'production'): Promise<boole
     pgPool = new Pool({
       connectionString: databaseUrl,
       ssl: isSsl ? { rejectUnauthorized: false } : false,
-      max: 15,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
+      max: 8,
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 5000,
     });
 
     // Test connectivity
@@ -861,12 +861,19 @@ async function runMigrations(pool: Pool) {
       console.log('[Database Migration] Migration 8 successfully committed.');
     }
 
-    // Guarantee created_at columns exist unconditionally on primary tables
+    // Guarantee created_at and hierarchy name columns exist unconditionally on primary tables
     const coreTables = ['user_panel_accounts', 'user_panel_users', 'user_panel_clients', 'user_panel_positions', 'user_panel_orders', 'user_panel_fund_transactions', 'user_panel_ledger_entries'];
     for (const tbl of coreTables) {
       try {
         await client.query(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`);
       } catch {}
+    }
+    for (const tbl of ['user_panel_clients', 'user_panel_accounts']) {
+      for (const col of ['master_name', 'broker_name', 'sub_broker_name']) {
+        try {
+          await client.query(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS ${col} TEXT`);
+        } catch {}
+      }
     }
 
     await client.query('COMMIT');
@@ -1009,6 +1016,8 @@ export const dbRepo = {
       marginAvailable: parseCleanNumber(r.margin_available),
       brokerId: r.broker_id || 'BRK-ROHAN-01',
       brokerName: r.broker_name || 'NexTrade Broker',
+      masterName: r.master_name || undefined,
+      subBrokerName: r.sub_broker_name || undefined,
       kycStatus: r.kyc_status || 'Verified',
       kycDocuments: r.kyc_documents,
       createdDate: r.created_date || (r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-03-29'),
@@ -1027,12 +1036,13 @@ export const dbRepo = {
         INSERT INTO user_panel_clients (
           id, name, email, phone, pan, status, is_demo, ledger_balance, open_pnl,
           peak_ledger, margin_used, income, margin_available, broker_id, broker_name,
+          master_name, sub_broker_name,
           kyc_status, kyc_documents, created_date, last_active, risk_limit,
           user_id, client_code, sub_broker_id, master_id, tenant_id, updated_at, created_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
           $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-          $21, $22, $23, $24, $25, NOW(), NOW()
+          $21, $22, $23, $24, $25, $26, $27, NOW(), NOW()
         )
         ON CONFLICT (id) DO UPDATE SET
           name = EXCLUDED.name,
@@ -1045,6 +1055,8 @@ export const dbRepo = {
           client_code = COALESCE(EXCLUDED.client_code, user_panel_clients.client_code),
           broker_id = COALESCE(EXCLUDED.broker_id, user_panel_clients.broker_id),
           broker_name = COALESCE(EXCLUDED.broker_name, user_panel_clients.broker_name),
+          master_name = COALESCE(EXCLUDED.master_name, user_panel_clients.master_name),
+          sub_broker_name = COALESCE(EXCLUDED.sub_broker_name, user_panel_clients.sub_broker_name),
           sub_broker_id = COALESCE(EXCLUDED.sub_broker_id, user_panel_clients.sub_broker_id),
           master_id = COALESCE(EXCLUDED.master_id, user_panel_clients.master_id),
           tenant_id = COALESCE(EXCLUDED.tenant_id, user_panel_clients.tenant_id),
@@ -1053,12 +1065,14 @@ export const dbRepo = {
         client.id, client.name, client.email, client.phone, client.pan, client.status,
         client.isDemo, client.ledgerBalance, client.openPnL, client.peakLedger,
         client.marginUsed, client.income, client.marginAvailable, client.brokerId,
-        client.brokerName, client.kycStatus, JSON.stringify(client.kycDocuments || []),
+        client.brokerName, (client as any).masterName || null, (client as any).subBrokerName || null,
+        client.kycStatus, JSON.stringify(client.kycDocuments || []),
         client.createdDate, client.lastActive, client.riskLimit, client.userId || client.id, client.clientCode || client.id,
         client.subBrokerId || null, client.masterId || null, client.tenantId || null
       ]);
     } catch (e: any) {
-      console.warn('[Database dbRepo.insertClient] insert notice:', e.message);
+      console.error('[Database dbRepo.insertClient] insert error:', e.message);
+      throw e;
     }
   },
 
@@ -1673,13 +1687,15 @@ export const dbRepo = {
     const cleanPhone = (account.phone || '').trim();
 
     try {
-      await pgPool.query(`
+        await pgPool.query(`
         INSERT INTO user_panel_accounts (
           id, user_id, name, email, phone, password_hash, role, role_title,
-          broker_id, sub_broker_id, master_id, tenant_id, organization, pan, referral_code, commission_share, status, created_at, updated_at
+          broker_id, sub_broker_id, master_id, master_name, broker_name, sub_broker_name,
+          tenant_id, organization, pan, referral_code, commission_share, status, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8,
-          $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), NOW()
+          $9, $10, $11, $12, $13, $14,
+          $15, $16, $17, $18, $19, $20, NOW(), NOW()
         )
         ON CONFLICT (id) DO UPDATE SET
           name = EXCLUDED.name,
@@ -1691,6 +1707,9 @@ export const dbRepo = {
           broker_id = COALESCE(NULLIF(EXCLUDED.broker_id, ''), user_panel_accounts.broker_id),
           sub_broker_id = COALESCE(NULLIF(EXCLUDED.sub_broker_id, ''), user_panel_accounts.sub_broker_id),
           master_id = COALESCE(NULLIF(EXCLUDED.master_id, ''), user_panel_accounts.master_id),
+          master_name = COALESCE(NULLIF(EXCLUDED.master_name, ''), user_panel_accounts.master_name),
+          broker_name = COALESCE(NULLIF(EXCLUDED.broker_name, ''), user_panel_accounts.broker_name),
+          sub_broker_name = COALESCE(NULLIF(EXCLUDED.sub_broker_name, ''), user_panel_accounts.sub_broker_name),
           tenant_id = COALESCE(NULLIF(EXCLUDED.tenant_id, ''), user_panel_accounts.tenant_id),
           organization = COALESCE(NULLIF(EXCLUDED.organization, ''), user_panel_accounts.organization),
           pan = COALESCE(NULLIF(EXCLUDED.pan, ''), user_panel_accounts.pan),
@@ -1710,6 +1729,9 @@ export const dbRepo = {
         account.brokerId || 'BRK-ROHAN-01',
         account.subBrokerId || null,
         account.masterId || null,
+        (account as any).masterName || null,
+        (account as any).brokerName || null,
+        (account as any).subBrokerName || null,
         account.tenantId || 'TNT-001',
         account.organization || '',
         account.pan || '',
@@ -1735,6 +1757,9 @@ export const dbRepo = {
               referral_code = COALESCE(NULLIF($12, ''), referral_code),
               commission_share = COALESCE($13, commission_share),
               status = COALESCE(NULLIF($14, ''), status),
+              master_name = COALESCE(NULLIF($16, ''), master_name),
+              broker_name = COALESCE(NULLIF($17, ''), broker_name),
+              sub_broker_name = COALESCE(NULLIF($18, ''), sub_broker_name),
               updated_at = NOW()
             WHERE LOWER(email) = LOWER($1) OR id = $15;
           `, [
@@ -1753,12 +1778,17 @@ export const dbRepo = {
             account.commissionShare ?? null,
             resolvedStatus,
             account.id,
+            (account as any).masterName || null,
+            (account as any).brokerName || null,
+            (account as any).subBrokerName || null,
           ]);
         } catch (inner: any) {
-          console.warn('[Database dbRepo.insertAccount email-upsert] notice:', inner.message);
+          console.error('[Database dbRepo.insertAccount email-upsert] error:', inner.message);
+          throw inner;
         }
       } else {
-        console.warn('[Database dbRepo.insertAccount] notice:', e.message);
+        console.error('[Database dbRepo.insertAccount] error:', e.message);
+        throw e;
       }
     }
 
@@ -1835,10 +1865,12 @@ export const dbRepo = {
             account.id,
           ]);
         } catch (inner: any) {
-          console.warn('[Database dbRepo.insertAccount user_panel_users email-upsert] notice:', inner.message);
+          console.error('[Database dbRepo.insertAccount user_panel_users email-upsert] error:', inner.message);
+          throw inner;
         }
       } else {
-        console.warn('[Database dbRepo.insertAccount user_panel_users] notice:', e.message);
+        console.error('[Database dbRepo.insertAccount user_panel_users] error:', e.message);
+        throw e;
       }
     }
   },
