@@ -255,11 +255,24 @@ export function deriveReferralCode(role: string, id: string, existing?: string |
   return `${prefix}-${suffix}`;
 }
 
-export function verifyHmacSignature(rawBody: string, signature: string, timestamp: number): boolean {
+export function normalizeTimestampToMs(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  const num = Number(str);
+  if (!Number.isNaN(num) && Number.isFinite(num) && num > 0) {
+    return num < 1e12 ? num * 1000 : num;
+  }
+  const parsed = Date.parse(str);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function verifyHmacSignature(rawBody: string, signature: string, timestamp: number | string): boolean {
   try {
     if (!signature || typeof signature !== 'string') return false;
-    // 5-minute replay window
-    if (!timestamp || Math.abs(Date.now() - timestamp) > 300000) return false;
+    const tsMs = normalizeTimestampToMs(timestamp);
+    // 5-minute replay window across 10-digit Unix seconds & 13-digit Unix ms
+    if (!tsMs || Math.abs(Date.now() - tsMs) > 300000) return false;
     const data = `${timestamp}.${rawBody}`;
     const expected = crypto.createHmac('sha256', INTERNAL_API_SECRET).update(data).digest('hex');
     const sigBuf = Buffer.from(signature, 'hex');
@@ -301,8 +314,8 @@ export function verifyS2SRequest(req: Request): { valid: boolean; reason?: strin
   ].filter(Boolean) as string[];
 
   if (sigHeader) {
-    const ts = Number(tsHeader);
-    if (!ts || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > 300000) {
+    const tsMs = normalizeTimestampToMs(tsHeader);
+    if (!tsMs || !Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 300000) {
       return { valid: false, reason: 'Expired or invalid S2S timestamp' };
     }
     const rawBody = typeof (req as any).rawBody === 'string'
@@ -312,10 +325,10 @@ export function verifyS2SRequest(req: Request): { valid: boolean; reason?: strin
     const pathWithoutQuery = (req.originalUrl || req.url || req.path || '').split('?')[0];
 
     const candidates = [
-      `${ts}.${method}.${pathWithoutQuery}.${rawBody}`,
-      `${ts}:${method}:${pathWithoutQuery}:${rawBody}`,
-      `${ts}.${rawBody}`,
-      `${ts}:${rawBody}`,
+      `${tsHeader}.${method}.${pathWithoutQuery}.${rawBody}`,
+      `${tsHeader}:${method}:${pathWithoutQuery}:${rawBody}`,
+      `${tsHeader}.${rawBody}`,
+      `${tsHeader}:${rawBody}`,
     ];
 
     const sigBuf = Buffer.from(sigHeader, 'hex');
@@ -393,8 +406,9 @@ export async function dispatchS2SHierarchySync(
   const targets = Array.from(new Set([resolvedAdmin, resolvedTp].filter(Boolean)));
 
   const s2sSecret = process.env.INTERNAL_COMMUNICATION_SECRET || process.env.INTERNAL_API_SECRET || process.env.S2S_SECRET || INTERNAL_API_SECRET || 'vertex-internal-s2s-secret';
-  const maxRetries = Math.max(0, options?.retries ?? 2);
-  const timeoutMs = Math.max(500, options?.timeoutMs ?? 5000);
+  const maxRetries = Math.max(0, options?.retries ?? 3);
+  const timeoutMs = Math.max(500, options?.timeoutMs ?? 10000);
+  const retryDelays = [1000, 3000, 6000];
 
   const settled = await Promise.allSettled(
     targets.map(async (baseUrl) => {
@@ -442,7 +456,8 @@ export async function dispatchS2SHierarchySync(
           clearTimeout(timer);
         }
         if (attempt < maxRetries) {
-          await new Promise(resolve => setTimeout(resolve, Math.min(1000, 150 * Math.pow(2, attempt))));
+          const backoffMs = retryDelays[attempt] ?? 6000;
+          await new Promise(resolve => setTimeout(resolve, backoffMs));
         }
       }
       return { target: baseUrl, ok: false, status: lastStatus, attempts };
@@ -2062,18 +2077,16 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
   }
 
   /**
-   * Shared S2S Credential Lookup helper against Admin-Dashbord
+   * Shared S2S Credential Lookup helper against Admin-Dashbord (10s timeout, 1 retry)
    */
   async function lookupCredentialFromAdmin(
     identifier: string,
     emailLower?: string,
     phoneDigits?: string,
-    timeoutMs = 15000
+    timeoutMs = 10000
   ): Promise<any | null> {
-    const adminUrl = (ADMIN_PANEL_URL || CENTRAL_ADMIN_URL || 'https://admin-dashbord-wxcq.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
+    const adminUrl = (process.env.ADMIN_PANEL_URL || process.env.CENTRAL_ADMIN_URL || process.env.CENTRAL_ADMIN_BASE_URL || ADMIN_PANEL_URL || 'https://admin-dashbord-wxcq.onrender.com').replace(/\/+$/, '').replace(/\/api$/, '');
     const lookupPath = '/api/internal/v1/auth/lookup-credential';
-    const timestamp = Date.now().toString();
-    const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const lookupPayload = JSON.stringify({
       identifier,
       email: emailLower || identifier.toLowerCase(),
@@ -2089,44 +2102,62 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     ].filter(Boolean))) as string[];
 
     for (const secret of lookupSecrets) {
-      try {
-        const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${lookupPayload}`).digest('hex');
-        const signatureMethod = crypto.createHmac('sha256', secret).update(`${timestamp}.POST.${lookupPath}.${lookupPayload}`).digest('hex');
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        const lRes = await fetch(`${adminUrl}${lookupPath}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-internal-signature': signature,
-            'x-s2s-signature': signature,
-            'x-signature-sha256': signatureMethod,
-            'x-internal-secret': secret,
-            'x-internal-timestamp': timestamp,
-            'x-timestamp': timestamp,
-            'x-internal-nonce': nonce,
-            'x-nonce': nonce,
-            'x-tenant-id': DEFAULT_TENANT_ID,
-          },
-          body: lookupPayload,
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
+      let shouldTryNextSecret = false;
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        const timestamp = Date.now().toString();
+        const nonce = `nonce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        try {
+          const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${lookupPayload}`).digest('hex');
+          const signatureMethod = crypto.createHmac('sha256', secret).update(`${timestamp}.POST.${lookupPath}.${lookupPayload}`).digest('hex');
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          const lRes = await fetch(`${adminUrl}${lookupPath}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-internal-signature': signature,
+              'x-s2s-signature': signature,
+              'x-signature-sha256': signatureMethod,
+              'x-internal-secret': secret,
+              'x-internal-timestamp': timestamp,
+              'x-timestamp': timestamp,
+              'x-internal-nonce': nonce,
+              'x-nonce': nonce,
+              'x-tenant-id': DEFAULT_TENANT_ID,
+            },
+            body: lookupPayload,
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
 
-        if (!lRes.ok) {
-          const errText = await lRes.text().catch(() => '');
-          console.warn(`[JIT Credential Lookup] Central Admin lookup non-200 for "${identifier}" (${adminUrl}): HTTP ${lRes.status} - ${errText}`);
-          if (lRes.status === 401 || lRes.status === 403) {
+          if (!lRes.ok) {
+            const errText = await lRes.text().catch(() => '');
+            console.warn(`[JIT Credential Lookup] Central Admin lookup non-200 for "${identifier}" (${adminUrl}, attempt ${attempt + 1}): HTTP ${lRes.status} - ${errText}`);
+            if (lRes.status === 401 || lRes.status === 403) {
+              shouldTryNextSecret = true;
+              break;
+            }
+            if (lRes.status >= 500 && attempt === 0) {
+              await new Promise(resolve => setTimeout(resolve, 400));
+              continue;
+            }
+            return null;
+          }
+
+          const lData = await lRes.json().catch(() => ({}));
+          const u = (lData?.found && lData?.user) ? lData.user : (lData?.user || (lData?.email || lData?.passwordHash ? lData : null));
+          if (u) return u;
+          return null;
+        } catch (jitErr: any) {
+          console.warn(`[UserPanel Login] Central Admin JIT lookup notice (attempt ${attempt + 1}):`, jitErr?.message || jitErr);
+          if (attempt === 0) {
+            await new Promise(resolve => setTimeout(resolve, 400));
             continue;
           }
-          break;
         }
-
-        const lData = await lRes.json().catch(() => ({}));
-        const u = (lData?.found && lData?.user) ? lData.user : (lData?.user || (lData?.email || lData?.passwordHash ? lData : null));
-        if (u) return u;
-      } catch (jitErr: any) {
-        console.warn('[UserPanel Login] Central Admin JIT lookup notice:', jitErr?.message || jitErr);
+      }
+      if (!shouldTryNextSecret) {
+        break;
       }
     }
     return null;
@@ -2751,10 +2782,154 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     });
   });
 
+  async function checkAccountEmailExists(cleanEmail: string): Promise<boolean> {
+    if (!cleanEmail) return false;
+    const normalized = cleanEmail.trim().toLowerCase();
+    if (userAccounts.some(u => (u.email || '').trim().toLowerCase() === normalized)) {
+      return true;
+    }
+    if (clients.some(c => !isDummyRecord(c) && (c.email || '').trim().toLowerCase() === normalized)) {
+      return true;
+    }
+    if (isUsingPostgres()) {
+      const dbExisting = await dbRepo.lookupCredentialByIdentifier(normalized);
+      if (dbExisting && (dbExisting.email || '').trim().toLowerCase() === normalized) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function normalizePartnerRole(raw: unknown): { role: UserRole; roleTitle: string } {
+    const rawRole = String(raw || '').trim().toLowerCase();
+    if (rawRole.includes('super')) {
+      return { role: 'super_admin', roleTitle: 'Super Administrator' };
+    }
+    if (rawRole.includes('master')) {
+      return { role: 'master', roleTitle: 'Master Admin' };
+    }
+    if (rawRole.includes('sub')) {
+      return { role: 'sub_broker', roleTitle: 'Sub-Broker / Franchisee' };
+    }
+    if (rawRole.includes('broker')) {
+      return { role: 'broker_admin', roleTitle: 'Broker Administrator' };
+    }
+    if (rawRole.includes('staff') || rawRole.includes('ops') || rawRole.includes('operation')) {
+      return { role: 'operations', roleTitle: 'Operations / Staff' };
+    }
+    return { role: 'trader_client', roleTitle: 'Trader Client' };
+  }
+
+  async function verifyCandidatePassword(passwordPlain: string, storedHash?: string | null): Promise<boolean> {
+    if (!storedHash || !passwordPlain) return false;
+    if (storedHash.startsWith('$2')) {
+      try {
+        if (await bcrypt.compare(passwordPlain, storedHash)) return true;
+      } catch {}
+    }
+    return verifyPassword(passwordPlain, storedHash);
+  }
+
+  async function hydrateAccountFromAdminUser(
+    u: any,
+    cleanLower: string,
+    cleanDigits: string,
+    fallbackPassword?: string
+  ): Promise<{ account: UserAccount; masterName?: string; brokerName?: string; subBrokerName?: string }> {
+    const masterName = u.masterName || u.master_name || undefined;
+    const brokerName = u.brokerName || u.broker_name || undefined;
+    const subBrokerName = u.subBrokerName || u.sub_broker_name || undefined;
+    const { role: normRole, roleTitle } = normalizePartnerRole(u.role || u.hierarchy_role || 'CLIENT');
+
+    const resolvedMasterId = normRole === 'master' ? (u.masterId || u.id) : (u.masterId || u.master_id || undefined);
+    const resolvedBrokerId = normRole === 'broker_admin' ? (u.brokerId || u.id) : (u.brokerId || u.broker_id || (normRole === 'master' ? '' : 'BRK-DEFAULT-01'));
+    const resolvedSubBrokerId = normRole === 'sub_broker' ? (u.subBrokerId || u.id) : (u.subBrokerId || u.sub_broker_id || undefined);
+
+    const account: UserAccount & { masterName?: string; brokerName?: string; subBrokerName?: string } = {
+      id: u.id,
+      userId: u.userId || u.client_code || u.clientCode || u.id,
+      name: u.name,
+      email: (u.email || cleanLower).trim().toLowerCase(),
+      phone: u.phone || cleanDigits || '',
+      passwordHash: u.passwordHash || u.password_hash || (u.password ? hashPasswordBcrypt(u.password) : (fallbackPassword ? hashPasswordBcrypt(fallbackPassword) : '')),
+      role: normRole,
+      roleTitle,
+      brokerId: resolvedBrokerId,
+      brokerName,
+      subBrokerId: resolvedSubBrokerId,
+      subBrokerName,
+      masterId: resolvedMasterId,
+      masterName,
+      tenantId: u.tenantId || u.tenant_id || DEFAULT_TENANT_ID,
+      organization: u.organization || u.company || 'NexTrade Platform',
+      pan: u.pan || 'ABCDE1234F',
+      referralCode: u.referralCode || u.referral_code || deriveReferralCode(normRole, u.id),
+      commissionShare: u.commissionShare ?? u.commission_share ?? null,
+      status: String(u.status || 'ACTIVE').toUpperCase(),
+      createdAt: u.createdAt || u.created_at || new Date().toISOString(),
+    };
+
+    const existingIdx = userAccounts.findIndex(x => x.id === account.id || x.email.toLowerCase() === account.email.toLowerCase());
+    if (existingIdx !== -1) {
+      userAccounts[existingIdx] = account;
+    } else {
+      userAccounts.push(account);
+    }
+
+    if (isUsingPostgres()) {
+      await dbRepo.insertAccount(account).catch(e => console.warn('[JIT Credential Lookup] DB upsert notice:', e.message));
+    }
+
+    if (normRole === 'trader_client') {
+      const existingClient = clients.find(c => c.id === u.id || c.userId === u.id || c.email?.toLowerCase() === account.email);
+      if (!existingClient) {
+        const initialBal = Number(u.initialBalance || u.balance || 0);
+        const newClientObj: Client = {
+          id: u.id,
+          userId: u.userId || u.id,
+          clientCode: u.clientCode || u.client_code || u.id,
+          name: u.name,
+          email: account.email,
+          phone: account.phone,
+          pan: account.pan || 'ABCDE1234F',
+          status: (account.status || 'Active') as any,
+          isDemo: false,
+          ledgerBalance: initialBal,
+          openPnL: 0,
+          peakLedger: initialBal,
+          marginUsed: 0,
+          income: 0,
+          marginAvailable: initialBal,
+          holding: 0,
+          reqHolding: 0,
+          brokerId: resolvedBrokerId || 'BRK-ROHAN-01',
+          brokerName: brokerName || 'Broker Desk',
+          tenantId: account.tenantId,
+          subBrokerId: resolvedSubBrokerId,
+          subBrokerName,
+          masterId: resolvedMasterId,
+          masterName,
+          kycStatus: 'Verified',
+          kycDocuments: ['PAN Card', 'Aadhaar Card'],
+          createdDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+          lastActive: 'Just now',
+          riskLimit: initialBal > 0 ? initialBal * 2 : 500000,
+        };
+        (newClientObj as any).passwordHash = account.passwordHash;
+        (newClientObj as any).referralCode = account.referralCode;
+        clients.unshift(newClientObj);
+        if (isUsingPostgres()) {
+          await dbRepo.insertClient(newClientObj).catch(() => { });
+        }
+      }
+    }
+    return { account, masterName, brokerName, subBrokerName };
+  }
+
   // Direct Login Endpoint — No OTP Required
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     try {
-      const identifier = req.body.identifier || req.body.email || req.body.userId;
+      const identifier = req.body.identifier || req.body.email || req.body.userId || req.body.phone;
       const password = req.body.password;
       if (!identifier || !password) {
         return res.status(400).json({
@@ -2768,11 +2943,36 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       const cleanDigits = cleanIdentifier.replace(/\D/g, '');
       const passwordStr = String(password);
 
-      // 1. Check in user_panel_accounts (PostgreSQL + in-memory userAccounts)
+      // 1. Check in PostgreSQL (user_panel_accounts, user_panel_users, user_panel_clients) + in-memory userAccounts
       let account: UserAccount | null = null;
 
       if (isUsingPostgres()) {
         account = await dbRepo.getAccountByIdentifier(cleanIdentifier);
+        if (!account) {
+          const clientCred = await dbRepo.lookupCredentialByIdentifier(cleanIdentifier);
+          if (clientCred) {
+            const { role: cRole, roleTitle: cTitle } = normalizePartnerRole(clientCred.role);
+            account = {
+              id: clientCred.id,
+              userId: clientCred.id,
+              name: clientCred.name,
+              email: clientCred.email,
+              phone: clientCred.phone,
+              passwordHash: clientCred.passwordHash || '',
+              role: cRole,
+              roleTitle: cTitle,
+              brokerId: clientCred.brokerId || 'BRK-DEFAULT-01',
+              subBrokerId: clientCred.subBrokerId || undefined,
+              masterId: clientCred.masterId || undefined,
+              tenantId: clientCred.tenantId || DEFAULT_TENANT_ID,
+              organization: clientCred.brokerName || 'NexTrade Platform',
+              referralCode: clientCred.referralCode || undefined,
+              commissionShare: clientCred.commissionShare ?? undefined,
+              status: clientCred.status,
+              createdAt: new Date().toISOString(),
+            };
+          }
+        }
       }
 
       if (!account) {
@@ -2795,7 +2995,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         }) || null;
       }
 
-      // 2. Check in systemUsers aliases (e.g. rohan.sen@nextrade.example, superadmin@nextrade.example, admin@nextrade.central)
+      // 2. Check in systemUsers aliases
       if (!account) {
         const sysUser = Object.values(systemUsers).find(u => {
           const uEmail = (u.email || '').trim().toLowerCase();
@@ -2832,7 +3032,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         }
       }
 
-      // 3. Check in live Trading Platform clients
+      // 3. Check in live Trading Platform clients (preserve stored hash or leave blank to trigger Admin JIT)
       if (!account) {
         const stripped = stripTenantPrefix(cleanIdentifier).toLowerCase();
         const liveClient = clients.find(c => {
@@ -2862,7 +3062,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
             name: liveClient.name,
             email: (liveClient.email || `${liveClient.id.toLowerCase()}@nextrade.example`).trim().toLowerCase(),
             phone: liveClient.phone || '',
-            passwordHash: hashPasswordBcrypt(passwordStr),
+            passwordHash: (liveClient as any).passwordHash || '',
             role: 'trader_client',
             roleTitle: 'Trader Client',
             brokerId: liveClient.brokerId || 'BRK-ROHAN-01',
@@ -2873,10 +3073,6 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
             pan: liveClient.pan || 'ABCDE1234F',
             createdAt: new Date().toISOString(),
           };
-          userAccounts.push(account);
-          if (isUsingPostgres()) {
-            dbRepo.insertAccount(account).catch(() => { });
-          }
         }
       }
 
@@ -2885,111 +3081,26 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       let canonicalBrokerName: string | undefined;
       let canonicalSubBrokerName: string | undefined;
 
-      // 4. JIT Credential Lookup from Central Admin (Admin-Dashbord)
-      if (!account) {
-        const u = await lookupCredentialFromAdmin(cleanIdentifier, cleanLower, cleanDigits, 15000);
+      // Verify local password first if local account & hash exist
+      let isPasswordValid = account?.passwordHash
+        ? await verifyCandidatePassword(passwordStr, account.passwordHash)
+        : false;
+
+      // 4. JIT Credential Lookup from Central Admin (Admin-Dashbord) when missing locally, unhashed, OR password changed in Admin Panel
+      if (!account || !account.passwordHash || !isPasswordValid) {
+        const lookupKey = account?.email || cleanIdentifier;
+        const u = await lookupCredentialFromAdmin(lookupKey, (account?.email || cleanLower), cleanDigits, 10000);
         if (u) {
           usedJitLookup = true;
-          canonicalMasterName = u.masterName || u.master_name || undefined;
-          canonicalBrokerName = u.brokerName || u.broker_name || undefined;
-          canonicalSubBrokerName = u.subBrokerName || u.sub_broker_name || undefined;
-
-          const rawRole = String(u.role || u.hierarchy_role || 'CLIENT').toUpperCase();
-          let normRole: UserRole = 'trader_client';
-          let roleTitle = 'Trader Client';
-          if (rawRole === 'SUPER_ADMIN' || rawRole === 'SUPER ADMIN') {
-            normRole = 'super_admin';
-            roleTitle = 'Super Administrator';
-          } else if (rawRole === 'MASTER' || rawRole === 'MASTER_ADMIN' || rawRole === 'MASTER ADMIN') {
-            normRole = 'master';
-            roleTitle = 'Master Admin';
-          } else if (rawRole === 'BROKER' || rawRole === 'BROKER_ADMIN' || rawRole === 'BROKER ADMIN') {
-            normRole = 'broker_admin';
-            roleTitle = 'Broker Administrator';
-          } else if (rawRole === 'SUB_BROKER' || rawRole === 'SUB-BROKER' || rawRole === 'SUB BROKER') {
-            normRole = 'sub_broker';
-            roleTitle = 'Sub-Broker / Franchisee';
-          } else if (rawRole === 'OPERATIONS' || rawRole === 'STAFF') {
-            normRole = 'operations';
-            roleTitle = 'Operations / Staff';
-          }
-
-          const resolvedMasterId = normRole === 'master' ? (u.masterId || u.id) : (u.masterId || u.master_id || undefined);
-          const resolvedBrokerId = normRole === 'broker_admin' ? (u.brokerId || u.id) : (u.brokerId || u.broker_id || (normRole === 'master' ? '' : 'BRK-DEFAULT-01'));
-          const resolvedSubBrokerId = normRole === 'sub_broker' ? (u.subBrokerId || u.id) : (u.subBrokerId || u.sub_broker_id || undefined);
-
-          account = {
-            id: u.id,
-            userId: u.userId || u.client_code || u.clientCode || u.id,
-            name: u.name,
-            email: (u.email || cleanLower).trim().toLowerCase(),
-            phone: u.phone || cleanDigits || '',
-            passwordHash: u.passwordHash || u.password_hash || (u.password ? hashPasswordBcrypt(u.password) : hashPasswordBcrypt(passwordStr)),
-            role: normRole,
-            roleTitle,
-            brokerId: resolvedBrokerId,
-            subBrokerId: resolvedSubBrokerId,
-            masterId: resolvedMasterId,
-            tenantId: u.tenantId || u.tenant_id || DEFAULT_TENANT_ID,
-            organization: u.organization || u.company || 'NexTrade Platform',
-            pan: u.pan || 'ABCDE1234F',
-            referralCode: u.referralCode || u.referral_code || deriveReferralCode(normRole, u.id),
-            commissionShare: u.commissionShare ?? u.commission_share ?? null,
-            status: u.status || 'ACTIVE',
-            createdAt: u.createdAt || u.created_at || new Date().toISOString(),
-          };
-
-          const existingIdx = userAccounts.findIndex(x => x.id === account!.id || x.email.toLowerCase() === account!.email.toLowerCase());
-          if (existingIdx !== -1) {
-            userAccounts[existingIdx] = account;
-          } else {
-            userAccounts.push(account);
-          }
-
-          if (isUsingPostgres()) {
-            await dbRepo.insertAccount(account).catch(e => console.warn('[JIT Credential Lookup] DB upsert notice:', e.message));
-          }
-
-          if (normRole === 'trader_client') {
-            const existingClient = clients.find(c => c.id === u.id || c.userId === u.id || c.email?.toLowerCase() === account!.email);
-            if (!existingClient) {
-              const initialBal = Number(u.initialBalance || u.balance || 0);
-              const newClientObj: Client = {
-                id: u.id,
-                userId: u.userId || u.id,
-                clientCode: u.clientCode || u.client_code || u.id,
-                name: u.name,
-                email: account.email,
-                phone: account.phone,
-                pan: account.pan || 'ABCDE1234F',
-                status: (account.status || 'Active') as any,
-                isDemo: false,
-                ledgerBalance: initialBal,
-                openPnL: 0,
-                peakLedger: initialBal,
-                marginUsed: 0,
-                income: 0,
-                marginAvailable: initialBal,
-                holding: 0,
-                reqHolding: 0,
-                brokerId: resolvedBrokerId || 'BRK-ROHAN-01',
-                brokerName: canonicalBrokerName || 'Broker Desk',
-                tenantId: account.tenantId,
-                subBrokerId: resolvedSubBrokerId,
-                masterId: resolvedMasterId,
-                kycStatus: 'Verified',
-                kycDocuments: ['PAN Card', 'Aadhaar Card'],
-                createdDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
-                lastActive: 'Just now',
-                riskLimit: initialBal > 0 ? initialBal * 2 : 500000,
-              };
-              clients.unshift(newClientObj);
-              if (isUsingPostgres()) {
-                await dbRepo.insertClient(newClientObj).catch(() => { });
-              }
-            }
-          }
-          console.log(`[JIT Credential Lookup] Successfully synced user ${u.name} (${u.id}) from Admin Panel to User Panel`);
+          const hydrated = await hydrateAccountFromAdminUser(u, cleanLower, cleanDigits, passwordStr);
+          account = hydrated.account;
+          canonicalMasterName = hydrated.masterName;
+          canonicalBrokerName = hydrated.brokerName;
+          canonicalSubBrokerName = hydrated.subBrokerName;
+          isPasswordValid = account.passwordHash
+            ? await verifyCandidatePassword(passwordStr, account.passwordHash)
+            : false;
+          console.log(`[JIT Credential Lookup] Synced authoritative user ${u.name} (${u.id}) from Admin Panel to User Panel`);
         }
       }
 
@@ -3032,23 +3143,6 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         });
       }
 
-      // Verify Password (supports bcrypt hashes from Admin Panel, local SHA-256 hashes, and fallback for unhashed legacy rows)
-      let isPasswordValid = false;
-      if (account.passwordHash) {
-        if (account.passwordHash.startsWith('$2')) {
-          try {
-            isPasswordValid = await bcrypt.compare(passwordStr, account.passwordHash);
-          } catch {
-            isPasswordValid = false;
-          }
-        }
-        if (!isPasswordValid) {
-          isPasswordValid = verifyPassword(passwordStr, account.passwordHash);
-        }
-      } else {
-        isPasswordValid = passwordStr === 'Password@123';
-      }
-
       if (!isPasswordValid) {
         pushAudit({
           id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -3068,27 +3162,31 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         });
       }
 
-      const rawRole = String(account.role || '').toLowerCase();
-      let normalizedRole: UserRole = 'trader_client';
-      let roleTitle = account.roleTitle || 'Trader Client';
-      if (rawRole.includes('super')) {
-        normalizedRole = 'super_admin';
-        roleTitle = roleTitle || 'Super Administrator';
-      } else if (rawRole.includes('master')) {
-        normalizedRole = 'master';
-        roleTitle = roleTitle || 'Master Admin';
-      } else if (rawRole.includes('sub')) {
-        normalizedRole = 'sub_broker';
-        roleTitle = roleTitle || 'Sub-Broker / Franchisee';
-      } else if (rawRole.includes('broker')) {
-        normalizedRole = 'broker_admin';
-        roleTitle = roleTitle || 'Broker Administrator';
-      } else if (rawRole.includes('staff') || rawRole.includes('ops') || rawRole.includes('operation')) {
-        normalizedRole = 'operations';
-        roleTitle = roleTitle || 'Operations / Staff';
-      }
+      const { role: normalizedRole, roleTitle } = normalizePartnerRole(account.role);
       account.role = normalizedRole;
-      account.roleTitle = roleTitle;
+      account.roleTitle = account.roleTitle || roleTitle;
+
+      // Reject pure Trader Clients from logging into the Partner / Broker OS Panel
+      if (normalizedRole === 'trader_client') {
+        pushAudit({
+          id: `LOG-${Date.now().toString().slice(-4)}`,
+          timestamp: new Date().toLocaleTimeString('en-GB') + ', Today',
+          user: account.name,
+          role: normalizedRole,
+          action: 'Client Login Redirected',
+          relatedEntity: 'User Panel Terminal',
+          ipAddress: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1',
+          result: 'Failed',
+          details: `Blocked pure trader client ${account.email} from Partner Panel and directed to Trading Platform`,
+        });
+
+        return res.status(403).json({
+          success: false,
+          error: 'TRADING_PLATFORM_REQUIRED',
+          message: 'Trader Clients cannot access the Broker OS Panel. Please login via the Trading Platform: https://trading-platform-2t6r.onrender.com',
+          tradingPlatformUrl: 'https://trading-platform-2t6r.onrender.com',
+        });
+      }
 
       // For partner logins from cached local accounts, refresh canonical hierarchy IDs & names from Admin-Dashbord
       if (!usedJitLookup && ['master', 'broker_admin', 'sub_broker', 'super_admin'].includes(normalizedRole)) {
@@ -3337,24 +3435,22 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       }
 
       // Check if account already exists
-      let existingAccount: UserAccount | null = null;
-      if (isUsingPostgres()) {
-        existingAccount = await dbRepo.getAccountByIdentifier(cleanEmail);
-      }
-      if (!existingAccount) {
-        existingAccount = userAccounts.find(u => u.email.toLowerCase() === cleanEmail) || null;
-      }
-
-      if (existingAccount) {
-        return res.status(400).json({
+      if (await checkAccountEmailExists(cleanEmail)) {
+        return res.status(409).json({
           success: false,
+          error: 'EMAIL_EXISTS',
           message: 'An account with this email address already exists. Please sign in.',
         });
       }
 
-      const targetRole = (['super_admin', 'master', 'broker_admin', 'sub_broker', 'operations', 'trader_client'].includes(role)
-        ? role
-        : 'trader_client') as AuthenticatedUser['role'];
+      const rawRoleNorm = String(role || '').trim().toLowerCase();
+      const targetRole: AuthenticatedUser['role'] =
+        rawRoleNorm === 'super_admin' ? 'super_admin'
+          : (rawRoleNorm === 'master' || rawRoleNorm === 'master_admin') ? 'master'
+            : (rawRoleNorm === 'broker_admin' || rawRoleNorm === 'broker') ? 'broker_admin'
+              : (rawRoleNorm === 'sub_broker' || rawRoleNorm === 'sub-broker') ? 'sub_broker'
+                : (rawRoleNorm === 'operations' || rawRoleNorm === 'staff') ? 'operations'
+                  : 'trader_client';
 
       const roleTitleMap: Record<string, string> = {
         'super_admin': 'Super Administrator',
@@ -3402,16 +3498,27 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         createdAt: new Date().toISOString(),
       };
 
-      userAccounts.push(newAccount);
       if (isUsingPostgres()) {
-        await dbRepo.insertAccount(newAccount);
+        try {
+          await dbRepo.insertAccount(newAccount);
+        } catch (dbErr: any) {
+          const isDup = dbErr?.code === '23505';
+          console.error('[DB] Failed to persist registered account:', dbErr.message);
+          return res.status(isDup ? 409 : 500).json({
+            success: false,
+            error: isDup ? 'EMAIL_EXISTS' : 'DB_ERROR',
+            message: isDup ? 'An account with this email address already exists.' : 'Database persistence failed during registration.',
+          });
+        }
       } else {
         savePersistence();
       }
+      userAccounts.push(newAccount);
 
-      // If trader_client (or partner), also sync to clients state & Trading Platform
-      if (targetRole === 'trader_client' || targetRole === 'sub_broker') {
-        const regMargin = req.body.initialMargin !== undefined ? Math.max(0, Number(req.body.initialMargin)) : (req.body.initialBalance !== undefined ? Math.max(0, Number(req.body.initialBalance)) : 0);
+      const regMargin = req.body.initialMargin !== undefined ? Math.max(0, Number(req.body.initialMargin)) : (req.body.initialBalance !== undefined ? Math.max(0, Number(req.body.initialBalance)) : 0);
+
+      // Pure trader_client also persists to clients table & syncs to Trading Platform
+      if (targetRole === 'trader_client') {
         const newClientRecord: Client = {
           id: newId,
           userId: newId,
@@ -3437,27 +3544,38 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
           riskLimit: regMargin > 0 ? regMargin * 2 : 500000,
           isLive: true,
         };
+        (newClientRecord as any).passwordHash = newAccount.passwordHash;
+        (newClientRecord as any).referralCode = regReferralCode;
 
-        clients.unshift(newClientRecord);
         if (isUsingPostgres()) {
-          dbRepo.insertClient(newClientRecord).catch(() => { });
+          try {
+            await dbRepo.insertClient(newClientRecord);
+          } catch (clientDbErr: any) {
+            console.error('[DB] Failed to persist registered client:', clientDbErr.message);
+            return res.status(500).json({ success: false, message: 'Database persistence failed while creating client profile.' });
+          }
         } else {
           savePersistence();
         }
+        clients.unshift(newClientRecord);
 
         // Upstream S2S sync to Trading Platform
-        tradingPlatformClient.s2sRequest({
+        void tradingPlatformClient.s2sRequest({
           method: 'POST',
           path: '/api/internal/v1/trading/clients',
           tenantId: DEFAULT_TENANT_ID,
           body: {
+            id: newId,
+            userId: newId,
             fullName: cleanName,
             email: cleanEmail,
             phone: cleanPhone || '+91 98000 00000',
             pan: newAccount.pan || 'ABCDE1234F',
+            passwordHash: newAccount.passwordHash,
+            password: cleanPassword,
             tenantId: DEFAULT_TENANT_ID,
             brokerId: newAccount.brokerId,
-            initialBalance: 100000,
+            initialBalance: regMargin,
           },
         }).catch((e: any) => console.warn('[Direct Register S2S] Upstream sync notice:', e.message));
 
@@ -3489,9 +3607,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       const syncRole = regRoleMap[targetRole] || 'CLIENT';
       const syncNodeType = regNodeTypeMap[targetRole] || 'client';
       const regCommShare = targetRole === 'sub_broker' ? 20 : (targetRole === 'trader_client' ? null : 40);
-      const regMargin = req.body.initialMargin !== undefined ? Math.max(0, Number(req.body.initialMargin)) : (req.body.initialBalance !== undefined ? Math.max(0, Number(req.body.initialBalance)) : 0);
 
-      await dispatchS2SHierarchySync({
+      const regSyncPromise = dispatchS2SHierarchySync({
         action: 'UPSERT',
         nodeType: syncNodeType,
         type: syncNodeType,
@@ -3513,7 +3630,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         subBrokerId: newAccount.subBrokerId,
         tenantId: newAccount.tenantId || DEFAULT_TENANT_ID,
         initialBalance: regMargin,
-      }).catch((e: any) => console.warn('[Register S2S] Admin-Dashbord sync notice:', e.message));
+      }, { retries: 3, timeoutMs: 10000 }).catch((e: any) => console.warn('[Register S2S] Sync notice:', e.message));
+      await Promise.race([regSyncPromise, new Promise(resolve => setTimeout(resolve, 1200))]);
 
       if (targetRole === 'broker_admin') {
         broadcastScopedEvent('broker.added', newAccount, { tenantId: newAccount.tenantId, brokerId: newAccount.brokerId });
@@ -3523,19 +3641,6 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         broadcastScopedEvent('master.added', newAccount, { tenantId: newAccount.tenantId });
       }
 
-      // Sign cryptographic token
-      const token = createSignedToken({
-        sub: newAccount.id,
-        name: newAccount.name,
-        email: newAccount.email,
-        role: newAccount.role,
-        roleTitle: newAccount.roleTitle,
-        brokerId: newAccount.brokerId,
-        tenantId: newAccount.tenantId,
-        organization: newAccount.organization || 'NexTrade Securities',
-        phone: newAccount.phone,
-      });
-
       const userProfile: AuthenticatedUser = {
         id: newAccount.id,
         name: newAccount.name,
@@ -3543,12 +3648,15 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         role: newAccount.role,
         roleTitle: newAccount.roleTitle,
         brokerId: newAccount.brokerId,
+        subBrokerId: newAccount.subBrokerId,
+        masterId: newAccount.masterId,
         tenantId: newAccount.tenantId,
         organization: newAccount.organization || 'NexTrade Securities',
         phone: newAccount.phone,
         timezone: 'IST (UTC +05:30)',
         currency: 'INR - Indian Rupee',
         avatar: newAccount.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase(),
+        referralCode: regReferralCode,
       };
 
       pushAudit({
@@ -3561,6 +3669,33 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         ipAddress: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1',
         result: 'Success',
         details: `New account instantly registered for ${newAccount.name} (${newAccount.email}) with role ${roleTitle}`,
+      });
+
+      if (targetRole === 'trader_client') {
+        return res.status(201).json({
+          success: true,
+          redirectToTradingPlatform: true,
+          tradingPlatformUrl: 'https://trading-platform-2t6r.onrender.com',
+          message: 'Trader Client account created! Please login via the Trading Platform: https://trading-platform-2t6r.onrender.com',
+          user: userProfile,
+          tenant: tenantBranding,
+        });
+      }
+
+      // Sign cryptographic token for Partner roles
+      const token = createSignedToken({
+        sub: newAccount.id,
+        name: newAccount.name,
+        email: newAccount.email,
+        role: newAccount.role,
+        roleTitle: newAccount.roleTitle,
+        brokerId: newAccount.brokerId,
+        subBrokerId: newAccount.subBrokerId,
+        masterId: newAccount.masterId,
+        tenantId: newAccount.tenantId,
+        organization: newAccount.organization || 'NexTrade Securities',
+        phone: newAccount.phone,
+        referralCode: regReferralCode,
       });
 
       return res.status(201).json({
@@ -3932,6 +4067,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       return res.status(400).json({ success: false, message: 'Name and email are required for master provisioning' });
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (await checkAccountEmailExists(cleanEmail)) {
+      return res.status(409).json({ success: false, error: 'EMAIL_EXISTS', message: `An account with email ${cleanEmail} already exists.` });
+    }
+
     const newMasterId = masterId || `MST-${Date.now().toString().slice(-6)}`;
     const passwordHash = hashPasswordBcrypt(password || 'Password@123');
 
@@ -3939,7 +4079,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       id: newMasterId,
       userId: newMasterId,
       name: masterName,
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       phone: phone || '',
       passwordHash,
       role: 'master',
@@ -3949,6 +4089,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       organization: organization || company || `${masterName} Prime`,
       referralCode: deriveReferralCode('master', newMasterId),
+      commissionShare: commissionShare !== undefined ? Number(commissionShare) : 40,
       createdAt: new Date().toISOString(),
     };
 
@@ -3956,8 +4097,9 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       try {
         await dbRepo.insertAccount(newMasterAccount);
       } catch (dbErr: any) {
+        const isDup = dbErr?.code === '23505';
         console.error('[DB] Failed to persist master in PostgreSQL:', dbErr.message);
-        return res.status(500).json({ success: false, message: 'Database persistence failed while creating master.' });
+        return res.status(isDup ? 409 : 500).json({ success: false, message: isDup ? 'An account with this email already exists.' : 'Database persistence failed while creating master.' });
       }
     }
 
@@ -3972,7 +4114,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     }
     tradingPlatformClient.clearCache();
 
-    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform (retries continue if cold-starting)
+    // Authoritative S2S sync to Central Admin (Admin-Dashbord) and Trading Platform (retries continue in background)
     const masterSyncPromise = dispatchS2SHierarchySync({
       action: 'UPSERT',
       nodeType: 'master',
@@ -3991,8 +4133,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       referralCode: deriveReferralCode('master', newMasterId),
       commissionShare: commissionShare ?? 20,
       status: 'ACTIVE',
-    }).catch((e: any) => console.warn('[AddMaster S2S] Admin-Dashbord sync notice:', e.message));
-    await Promise.race([masterSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
+    }, { retries: 3, timeoutMs: 10000 }).catch((e: any) => console.warn('[AddMaster S2S] Admin-Dashbord sync notice:', e.message));
+    await Promise.race([masterSyncPromise, new Promise(resolve => setTimeout(resolve, 1200))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -4040,6 +4182,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       return res.status(400).json({ success: false, message: 'Name and email are required for broker provisioning' });
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (await checkAccountEmailExists(cleanEmail)) {
+      return res.status(409).json({ success: false, error: 'EMAIL_EXISTS', message: `An account with email ${cleanEmail} already exists.` });
+    }
+
     const assignedMasterId = (user.role === 'master' || user.role === 'master_admin')
       ? (user.masterId || user.sub)
       : (masterId || user.masterId || 'MST-ALPHA-01');
@@ -4050,7 +4197,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       id: newBrokerId,
       userId: newBrokerId,
       name: brokerName,
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       phone: phone || '',
       passwordHash,
       role: 'broker_admin',
@@ -4060,6 +4207,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       organization: organization || company || `${brokerName} Securities`,
       referralCode: deriveReferralCode('broker_admin', newBrokerId),
+      commissionShare: Number(commissionRate ?? markup ?? 12),
       createdAt: new Date().toISOString(),
     };
 
@@ -4067,8 +4215,9 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       try {
         await dbRepo.insertAccount(newBrokerAccount);
       } catch (dbErr: any) {
+        const isDup = dbErr?.code === '23505';
         console.error('[DB] Failed to persist broker in PostgreSQL:', dbErr.message);
-        return res.status(500).json({ success: false, message: 'Database persistence failed while creating broker.' });
+        return res.status(isDup ? 409 : 500).json({ success: false, message: isDup ? 'An account with this email already exists.' : 'Database persistence failed while creating broker.' });
       }
     }
 
@@ -4104,8 +4253,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       commissionRate: commissionRate ?? markup ?? 12,
       commissionShare: commissionRate ?? markup ?? 12,
       status: 'ACTIVE',
-    }).catch((e: any) => console.warn('[AddBroker S2S] Admin-Dashbord sync notice:', e.message));
-    await Promise.race([brokerSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
+    }, { retries: 3, timeoutMs: 10000 }).catch((e: any) => console.warn('[AddBroker S2S] Admin-Dashbord sync notice:', e.message));
+    await Promise.race([brokerSyncPromise, new Promise(resolve => setTimeout(resolve, 1200))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -4154,6 +4303,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       return res.status(400).json({ success: false, message: 'Name and email are required for sub-broker provisioning' });
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (await checkAccountEmailExists(cleanEmail)) {
+      return res.status(409).json({ success: false, error: 'EMAIL_EXISTS', message: `An account with email ${cleanEmail} already exists.` });
+    }
+
     const assignedBrokerId = user.role === 'broker_admin' ? user.brokerId : (brokerId || user.brokerId || 'BRK-ROHAN-01');
     const parentBroker = userAccounts.find(u => u.brokerId === assignedBrokerId || u.id === assignedBrokerId);
     const assignedMasterId = parentBroker?.masterId || user.masterId || 'MST-ALPHA-01';
@@ -4164,7 +4318,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       id: newSubBrokerId,
       userId: newSubBrokerId,
       name: subBrokerName,
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       phone: phone || '',
       passwordHash,
       role: 'sub_broker',
@@ -4175,6 +4329,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       organization: organization || company || `${subBrokerName} Franchise`,
       referralCode: deriveReferralCode('sub_broker', newSubBrokerId),
+      commissionShare: Number(commissionRate ?? markup ?? 8),
       createdAt: new Date().toISOString(),
     };
 
@@ -4182,8 +4337,9 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       try {
         await dbRepo.insertAccount(newSubBrokerAccount);
       } catch (dbErr: any) {
+        const isDup = dbErr?.code === '23505';
         console.error('[DB] Failed to persist sub-broker in PostgreSQL:', dbErr.message);
-        return res.status(500).json({ success: false, message: 'Database persistence failed while creating sub-broker.' });
+        return res.status(isDup ? 409 : 500).json({ success: false, message: isDup ? 'An account with this email already exists.' : 'Database persistence failed while creating sub-broker.' });
       }
     }
 
@@ -4220,8 +4376,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       commissionRate: commissionRate ?? markup ?? 8,
       commissionShare: commissionRate ?? markup ?? 8,
       status: 'ACTIVE',
-    }).catch((e: any) => console.warn('[AddSubBroker S2S] Admin-Dashbord sync notice:', e.message));
-    await Promise.race([subBrokerSyncPromise, new Promise(resolve => setTimeout(resolve, 2500))]);
+    }, { retries: 3, timeoutMs: 10000 }).catch((e: any) => console.warn('[AddSubBroker S2S] Admin-Dashbord sync notice:', e.message));
+    await Promise.race([subBrokerSyncPromise, new Promise(resolve => setTimeout(resolve, 1200))]);
 
     pushAudit({
       id: `LOG-${Date.now().toString().slice(-4)}`,
@@ -4240,6 +4396,138 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
   });
 
   // Authoritative Cross-Platform Hierarchy S2S Receiver
+  // Bidirectional S2S Credential Lookup for Admin-Dashbord & Trading-Platform
+  app.post(['/api/internal/v1/auth/lookup-credential', '/api/internal/auth/lookup-credential'], async (req: Request, res: Response) => {
+    const s2sCheck = verifyS2SRequest(req);
+    if (!s2sCheck.valid) {
+      return res.status(401).json({ success: false, message: s2sCheck.reason || 'Invalid S2S signature' });
+    }
+
+    const rawIdentifier = String(
+      req.body?.identifier ||
+      req.body?.email ||
+      req.body?.phone ||
+      req.body?.userId ||
+      req.body?.referralCode ||
+      ''
+    ).trim();
+    if (!rawIdentifier) {
+      return res.status(400).json({ success: false, found: false, message: 'Identifier is required' });
+    }
+
+    const cleanLower = rawIdentifier.toLowerCase();
+    const digits = rawIdentifier.replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : (digits.length >= 7 ? digits : '');
+    const phoneMatches = (candidatePhone?: string) => {
+      if (!last10 || !candidatePhone) return false;
+      const candDigits = candidatePhone.replace(/\D/g, '');
+      return candDigits === digits || (candDigits.length >= 10 && candDigits.slice(-10) === last10);
+    };
+
+    try {
+      const dbMatch = isUsingPostgres() ? await dbRepo.lookupCredentialByIdentifier(rawIdentifier) : null;
+
+      const memAcct = userAccounts.find(u =>
+        (u.email || '').trim().toLowerCase() === cleanLower ||
+        (u.id || '').trim().toLowerCase() === cleanLower ||
+        (u.userId || '').trim().toLowerCase() === cleanLower ||
+        (u.referralCode || '').trim().toLowerCase() === cleanLower ||
+        (u.phone || '') === rawIdentifier ||
+        phoneMatches(u.phone)
+      );
+
+      const memClient = clients.find(c =>
+        !isDummyRecord(c) && (
+          (c.email || '').trim().toLowerCase() === cleanLower ||
+          (c.id || '').trim().toLowerCase() === cleanLower ||
+          (c.userId || '').trim().toLowerCase() === cleanLower ||
+          (c.clientCode || '').trim().toLowerCase() === cleanLower ||
+          ((c as any).referralCode || '').trim().toLowerCase() === cleanLower ||
+          (c.phone || '') === rawIdentifier ||
+          phoneMatches(c.phone) ||
+          (memAcct?.email && (c.email || '').trim().toLowerCase() === memAcct.email.trim().toLowerCase()) ||
+          (dbMatch?.email && (c.email || '').trim().toLowerCase() === dbMatch.email.trim().toLowerCase())
+        )
+      );
+
+      const sysMatch = !dbMatch && !memAcct && !memClient
+        ? Object.values(systemUsers).find(u =>
+            (u.email || '').trim().toLowerCase() === cleanLower ||
+            (u.id || '').trim().toLowerCase() === cleanLower ||
+            phoneMatches(u.phone)
+          )
+        : null;
+
+      if (!dbMatch && !memAcct && !memClient && !sysMatch) {
+        return res.status(200).json({ success: true, found: false, message: 'Account not found' });
+      }
+
+      const rawRole = String(
+        dbMatch?.role || memAcct?.role || sysMatch?.role || (memClient ? 'trader_client' : 'trader_client')
+      ).toLowerCase();
+      const canonicalRoleMap: Record<string, string> = {
+        super_admin: 'SUPER_ADMIN',
+        master: 'MASTER',
+        master_admin: 'MASTER',
+        broker_admin: 'BROKER',
+        broker: 'BROKER',
+        sub_broker: 'SUB_BROKER',
+        operations: 'OPERATIONS',
+        trader_client: 'CLIENT',
+        client: 'CLIENT',
+      };
+      const canonicalRole = canonicalRoleMap[rawRole] || rawRole.toUpperCase();
+
+      const resolvedId = dbMatch?.id || memAcct?.id || memClient?.id || sysMatch!.id;
+      const resolvedEmail = (dbMatch?.email || memAcct?.email || memClient?.email || sysMatch?.email || '').trim().toLowerCase();
+      const resolvedName = dbMatch?.name || memAcct?.name || memClient?.name || sysMatch?.name || resolvedEmail;
+      const resolvedPhone = dbMatch?.phone || memAcct?.phone || memClient?.phone || sysMatch?.phone || '';
+      const resolvedHash = dbMatch?.passwordHash || memAcct?.passwordHash || (memClient as any)?.passwordHash || (sysMatch ? hashPasswordBcrypt('Password@123') : null);
+      const resolvedMasterId = dbMatch?.masterId || memAcct?.masterId || memClient?.masterId || sysMatch?.masterId || (canonicalRole === 'MASTER' ? resolvedId : null);
+      const resolvedBrokerId = dbMatch?.brokerId || memAcct?.brokerId || memClient?.brokerId || sysMatch?.brokerId || (canonicalRole === 'BROKER' ? resolvedId : null);
+      const resolvedSubBrokerId = dbMatch?.subBrokerId || memAcct?.subBrokerId || memClient?.subBrokerId || sysMatch?.subBrokerId || (canonicalRole === 'SUB_BROKER' ? resolvedId : null);
+
+      const lookupAcctFor = (targetId?: string | null) =>
+        targetId ? userAccounts.find(a => a.id === targetId || a.masterId === targetId || a.brokerId === targetId || a.subBrokerId === targetId) : undefined;
+
+      const resolvedMasterName = dbMatch?.masterName || (memAcct as any)?.masterName || (memClient as any)?.masterName || lookupAcctFor(resolvedMasterId)?.name || (canonicalRole === 'MASTER' ? resolvedName : null);
+      const resolvedBrokerName = dbMatch?.brokerName || (memAcct as any)?.brokerName || memClient?.brokerName || lookupAcctFor(resolvedBrokerId)?.name || (canonicalRole === 'BROKER' ? resolvedName : null);
+      const resolvedSubBrokerName = dbMatch?.subBrokerName || (memAcct as any)?.subBrokerName || memClient?.subBrokerName || lookupAcctFor(resolvedSubBrokerId)?.name || (canonicalRole === 'SUB_BROKER' ? resolvedName : null);
+      const resolvedReferralCode = dbMatch?.referralCode || memAcct?.referralCode || (memClient as any)?.referralCode || deriveReferralCode(rawRole, resolvedId) || null;
+      const resolvedBalance = Number(memClient?.ledgerBalance ?? (memClient as any)?.balance ?? dbMatch?.initialBalance ?? 0);
+      const resolvedCommission = dbMatch?.commissionShare ?? memAcct?.commissionShare ?? null;
+      const resolvedStatus = (dbMatch?.status || memAcct?.status || memClient?.status || 'ACTIVE').toString().toUpperCase();
+
+      return res.status(200).json({
+        success: true,
+        found: true,
+        user: {
+          id: resolvedId,
+          userId: memClient?.clientCode || memAcct?.userId || resolvedId,
+          name: resolvedName,
+          email: resolvedEmail,
+          phone: resolvedPhone,
+          passwordHash: resolvedHash,
+          role: canonicalRole,
+          status: resolvedStatus,
+          referralCode: resolvedReferralCode,
+          masterId: resolvedMasterId,
+          masterName: resolvedMasterName,
+          brokerId: resolvedBrokerId,
+          brokerName: resolvedBrokerName,
+          subBrokerId: resolvedSubBrokerId,
+          subBrokerName: resolvedSubBrokerName,
+          initialBalance: resolvedBalance,
+          commissionShare: resolvedCommission,
+          tenantId: dbMatch?.tenantId || memAcct?.tenantId || memClient?.tenantId || DEFAULT_TENANT_ID,
+        },
+      });
+    } catch (err: any) {
+      console.error('[POST /api/internal/v1/auth/lookup-credential] Error:', err?.message || err);
+      return res.status(500).json({ success: false, message: err?.message || 'Credential lookup failed' });
+    }
+  });
+
   app.post(['/api/internal/v1/hierarchy/sync', '/api/internal/hierarchy/sync'], async (req: Request, res: Response) => {
     const s2sCheck = verifyS2SRequest(req);
     if (!s2sCheck.valid) {
@@ -4444,7 +4732,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         if (incomingMasterName) (existingClient as any).masterName = incomingMasterName;
         if (tenantId) existingClient.tenantId = tenantId;
         if (node.status) existingClient.status = node.status;
-        if (isUsingPostgres()) dbRepo.insertClient(existingClient).catch(console.warn);
+        (existingClient as any).passwordHash = resolvedPasswordHash;
+        (existingClient as any).referralCode = resolvedReferralCode;
         persistentLocalClients.set(existingClient.id, { ...existingClient });
         if (isUsingPostgres()) {
           await dbRepo.insertClient(existingClient).catch(console.warn);
@@ -4480,8 +4769,9 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
           riskLimit: 500000,
           isLive: true,
         };
+        (newClient as any).passwordHash = resolvedPasswordHash;
+        (newClient as any).referralCode = resolvedReferralCode;
         clients.unshift(newClient);
-        if (isUsingPostgres()) dbRepo.insertClient(newClient).catch(console.warn);
         persistentLocalClients.set(newClient.id, { ...newClient });
         if (isUsingPostgres()) {
           await dbRepo.insertClient(newClient).catch(console.warn);
@@ -4787,6 +5077,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       return res.status(400).json({ success: false, message: 'Full name and email address are required' });
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (await checkAccountEmailExists(cleanEmail)) {
+      return res.status(409).json({ success: false, error: 'EMAIL_EXISTS', message: `An account with email ${cleanEmail} already exists.` });
+    }
+
     // PAN is optional: clean if provided, default to ABCDE1234F if omitted
     let panClean = String(pan || '').trim().toUpperCase();
     if (panClean && !/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(panClean)) {
@@ -4857,8 +5152,8 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       id: newId,
       userId: newId,
       clientCode: newId,
-      name,
-      email,
+      name: String(name).trim(),
+      email: cleanEmail,
       phone: formattedPhone,
       pan: panClean,
       status: 'Active',
@@ -4889,11 +5184,14 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
     // Provision user login account with bcrypt hash and persist both client + auth account in PostgreSQL first
     const defaultPassword = req.body.password || 'Password@123';
     const bcryptPasswordHash = hashPasswordBcrypt(defaultPassword);
+    const clientReferralCode = req.body.referralCode || deriveReferralCode('trader_client', newId) || newId;
+    (newClient as any).passwordHash = bcryptPasswordHash;
+    (newClient as any).referralCode = clientReferralCode;
     const clientAccount: UserAccount & { masterName?: string; brokerName?: string; subBrokerName?: string } = {
       id: newId,
       userId: newId,
-      name,
-      email: email.trim().toLowerCase(),
+      name: String(name).trim(),
+      email: cleanEmail,
       phone: phoneClean,
       passwordHash: bcryptPasswordHash,
       role: 'trader_client',
@@ -4907,6 +5205,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       tenantId: user.tenantId || DEFAULT_TENANT_ID,
       organization: newClient.brokerName,
       pan: panClean,
+      referralCode: clientReferralCode,
       createdAt: new Date().toISOString(),
     };
 
@@ -4915,8 +5214,9 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
         await dbRepo.insertClient(newClient);
         await dbRepo.insertAccount(clientAccount);
       } catch (dbErr: any) {
+        const isDup = dbErr?.code === '23505';
         console.error('[DB] Failed to persist new client in PostgreSQL:', dbErr.message);
-        return res.status(500).json({ success: false, message: 'Database persistence failed while creating client.' });
+        return res.status(isDup ? 409 : 500).json({ success: false, message: isDup ? 'A client with this email already exists.' : 'Database persistence failed while creating client.' });
       }
     }
 
@@ -4971,6 +5271,7 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       pan: panClean,
       password: defaultPassword,
       passwordHash: bcryptPasswordHash,
+      referralCode: clientReferralCode,
       tenantId: newClient.tenantId,
       brokerId: assignedBrokerId,
       brokerName: assignedBrokerName,
@@ -4983,11 +5284,11 @@ export function mergeClients(existing: Client[], incomingRaw: any[]): Client[] {
       balance: margin,
       isDemo: newClient.isDemo,
       status: 'ACTIVE',
-    }).catch((e: any) => console.warn('[AddClient S2S] Admin-Dashbord sync notice:', e.message));
+    }, { retries: 3, timeoutMs: 10000 }).catch((e: any) => console.warn('[AddClient S2S] Admin-Dashbord sync notice:', e.message));
 
     await Promise.race([
       Promise.allSettled([tpClientCreatePromise, hierarchySyncPromise]),
-      new Promise(resolve => setTimeout(resolve, 2500)),
+      new Promise(resolve => setTimeout(resolve, 1200)),
     ]);
 
     pushAudit({

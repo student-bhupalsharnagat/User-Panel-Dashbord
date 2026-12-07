@@ -229,7 +229,7 @@ export const api = {
     role?: string;
     organization?: string;
     pan?: string;
-  }): Promise<{ success: boolean; user: AuthenticatedUser; token: string; tenant?: TenantBranding }> {
+  }): Promise<{ success: boolean; user: AuthenticatedUser; token?: string; redirectToTradingPlatform?: boolean; tradingPlatformUrl?: string; message?: string; tenant?: TenantBranding }> {
     const res = await fetch(resolveApiUrl('/api/auth/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -239,7 +239,7 @@ export const api = {
     if (!res.ok || !data.success) {
       throw new Error(data.message || 'Registration failed. Please try again.');
     }
-    if (data.token) {
+    if (data.token && !data.redirectToTradingPlatform) {
       setAuthToken(data.token);
     }
     return data;

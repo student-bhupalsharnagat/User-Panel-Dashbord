@@ -29,6 +29,8 @@ export const AuthView: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [redirectUrl, setRedirectUrl] = useState<string | null>(null);
 
   // Login form state
   const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -39,7 +41,7 @@ export const AuthView: React.FC = () => {
   const [regEmail, setRegEmail] = useState('');
   const [regPhone, setRegPhone] = useState('');
   const [regPassword, setRegPassword] = useState('');
-  const [regRole, setRegRole] = useState<UserRole>('trader_client');
+  const [regRole, setRegRole] = useState<UserRole>('broker_admin');
   const [regOrg, setRegOrg] = useState('');
   const [regPan, setRegPan] = useState('');
 
@@ -47,6 +49,8 @@ export const AuthView: React.FC = () => {
   const handleLoginSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setErrorMessage(null);
+    setSuccessMessage(null);
+    setRedirectUrl(null);
 
     if (!loginIdentifier.trim() || !loginPassword.trim()) {
       setErrorMessage('Please enter your Identifier (Email, Mobile, or User ID) and Password.');
@@ -68,6 +72,8 @@ export const AuthView: React.FC = () => {
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    setSuccessMessage(null);
+    setRedirectUrl(null);
 
     if (!regName.trim() || !regEmail.trim() || !regPassword.trim()) {
       setErrorMessage('Full Name, Email Address, and Password are required.');
@@ -81,15 +87,21 @@ export const AuthView: React.FC = () => {
 
     setIsLoading(true);
     try {
-      await register({
+      const regRes = await register({
         name: regName.trim(),
-        email: regEmail.trim(),
+        email: regEmail.trim().toLowerCase(),
         phone: regPhone.trim() || undefined,
         password: regPassword.trim(),
         role: regRole,
         organization: regOrg.trim() || undefined,
         pan: regPan.trim() || undefined,
       });
+      if (regRes?.redirectToTradingPlatform) {
+        setSuccessMessage(
+          regRes.message || 'Trader Client account created successfully! Please login via the Trading Platform.'
+        );
+        setRedirectUrl(regRes.tradingPlatformUrl || 'https://trading-platform-2t6r.onrender.com');
+      }
     } catch (err: any) {
       setErrorMessage(err.message || 'Registration failed. Please check your inputs.');
       showToast(err.message || 'Registration failed', 'error');
@@ -144,6 +156,8 @@ export const AuthView: React.FC = () => {
               onClick={() => {
                 setActiveTab('login');
                 setErrorMessage(null);
+                setSuccessMessage(null);
+                setRedirectUrl(null);
               }}
               className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 activeTab === 'login'
@@ -159,6 +173,8 @@ export const AuthView: React.FC = () => {
               onClick={() => {
                 setActiveTab('register');
                 setErrorMessage(null);
+                setSuccessMessage(null);
+                setRedirectUrl(null);
               }}
               className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 activeTab === 'register'
@@ -171,11 +187,42 @@ export const AuthView: React.FC = () => {
             </button>
           </div>
 
+          {/* Success Redirect Banner */}
+          {successMessage && (
+            <div className="mb-5 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs space-y-2.5 animate-fadeIn">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="flex-1">{successMessage}</div>
+              </div>
+              <a
+                href={redirectUrl || 'https://trading-platform-2t6r.onrender.com'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+              >
+                <span>Login on Trading Platform</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
           {/* Error Banner */}
           {errorMessage && (
             <div className="mb-5 p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5 animate-fadeIn">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <div className="flex-1">{errorMessage}</div>
+              <div className="flex-1 space-y-1.5">
+                <div>{errorMessage}</div>
+                {(errorMessage.includes('Trading Platform') || errorMessage.includes('trading-platform-2t6r.onrender.com')) && (
+                  <a
+                    href="https://trading-platform-2t6r.onrender.com"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-purple-300 hover:text-purple-200 underline font-semibold"
+                  >
+                    <span>Login on Trading Platform →</span>
+                  </a>
+                )}
+              </div>
             </div>
           )}
 
@@ -314,10 +361,10 @@ export const AuthView: React.FC = () => {
                   onChange={(e) => setRegRole(e.target.value as UserRole)}
                   className="w-full px-3 py-2 bg-[#10172a] border border-[#1d2945] rounded-xl text-xs text-slate-200 focus:outline-none focus:border-purple-500 transition-colors"
                 >
-                  <option value="trader_client">Trader Client (DMA Terminal Access)</option>
                   <option value="broker_admin">Broker Admin (Full Broker Infrastructure)</option>
                   <option value="sub_broker">Sub-Broker / Partner (Franchisee Desk)</option>
                   <option value="master">Master Broker (Institutional Partner)</option>
+                  <option value="trader_client">Trader Client (Trading Platform)</option>
                 </select>
               </div>
 

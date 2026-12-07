@@ -257,6 +257,9 @@ export async function initDatabase(appEnv: string = 'production'): Promise<boole
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS master_name TEXT;');
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS broker_name TEXT;');
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS sub_broker_name TEXT;');
+      await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS password_hash TEXT;');
+      await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS referral_code TEXT;');
+      await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_clients ADD COLUMN IF NOT EXISTS commission_share NUMERIC(10, 2);');
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_accounts ADD COLUMN IF NOT EXISTS referral_code TEXT;');
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_accounts ADD COLUMN IF NOT EXISTS commission_share NUMERIC(10, 2);');
       await dropFkClient.query('ALTER TABLE IF EXISTS user_panel_accounts ADD COLUMN IF NOT EXISTS status TEXT DEFAULT \'ACTIVE\';');
@@ -1031,6 +1034,9 @@ export const dbRepo = {
 
   async insertClient(client: Client): Promise<void> {
     if (!pgPool || !isPostgresReady || isDummyRecord(client)) return;
+    const cleanEmail = (client.email || '').trim().toLowerCase();
+    const pwHash = (client as any).passwordHash || (client as any).password_hash || null;
+    const refCode = (client as any).referralCode || (client as any).referral_code || client.clientCode || null;
     try {
       await pgPool.query(`
         INSERT INTO user_panel_clients (
@@ -1038,11 +1044,11 @@ export const dbRepo = {
           peak_ledger, margin_used, income, margin_available, broker_id, broker_name,
           master_name, sub_broker_name,
           kyc_status, kyc_documents, created_date, last_active, risk_limit,
-          user_id, client_code, sub_broker_id, master_id, tenant_id, updated_at, created_at
+          user_id, client_code, sub_broker_id, master_id, tenant_id, password_hash, referral_code, updated_at, created_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
           $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-          $21, $22, $23, $24, $25, $26, $27, NOW(), NOW()
+          $21, $22, $23, $24, $25, $26, $27, $28, $29, NOW(), NOW()
         )
         ON CONFLICT (id) DO UPDATE SET
           name = EXCLUDED.name,
@@ -1060,15 +1066,17 @@ export const dbRepo = {
           sub_broker_id = COALESCE(EXCLUDED.sub_broker_id, user_panel_clients.sub_broker_id),
           master_id = COALESCE(EXCLUDED.master_id, user_panel_clients.master_id),
           tenant_id = COALESCE(EXCLUDED.tenant_id, user_panel_clients.tenant_id),
+          password_hash = COALESCE(NULLIF(EXCLUDED.password_hash, ''), user_panel_clients.password_hash),
+          referral_code = COALESCE(NULLIF(EXCLUDED.referral_code, ''), user_panel_clients.referral_code),
           updated_at = NOW();
       `, [
-        client.id, client.name, client.email, client.phone, client.pan, client.status,
+        client.id, client.name, cleanEmail, client.phone, client.pan, client.status,
         client.isDemo, client.ledgerBalance, client.openPnL, client.peakLedger,
         client.marginUsed, client.income, client.marginAvailable, client.brokerId,
         client.brokerName, (client as any).masterName || null, (client as any).subBrokerName || null,
         client.kycStatus, JSON.stringify(client.kycDocuments || []),
         client.createdDate, client.lastActive, client.riskLimit, client.userId || client.id, client.clientCode || client.id,
-        client.subBrokerId || null, client.masterId || null, client.tenantId || null
+        client.subBrokerId || null, client.masterId || null, client.tenantId || null, pwHash, refCode
       ]);
     } catch (e: any) {
       console.error('[Database dbRepo.insertClient] insert error:', e.message);
@@ -1929,8 +1937,8 @@ export const dbRepo = {
            OR LOWER(user_id) = $1
            OR LOWER(COALESCE(referral_code, '')) = $1
            OR phone = $2
-           OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(phone, '\\D', '', 'g') = $3)
-           OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 10) = RIGHT($3, 10))
+           OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $3)
+           OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = RIGHT($3, 10))
         LIMIT 1
       `, [clean, raw, digits]);
       let r = res.rows[0];
@@ -1943,8 +1951,8 @@ export const dbRepo = {
              OR LOWER(id) = $1
              OR LOWER(COALESCE(referral_code, '')) = $1
              OR phone = $2
-             OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(phone, '\\D', '', 'g') = $3)
-             OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 10) = RIGHT($3, 10))
+             OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $3)
+             OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = RIGHT($3, 10))
           LIMIT 1
         `, [clean, raw, digits]);
         r = uRes.rows[0];
@@ -1960,8 +1968,8 @@ export const dbRepo = {
                OR LOWER(id) = $1
                OR LOWER(COALESCE(hierarchy_id, '')) = $1
                OR phone = $2
-               OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(phone, '\\D', '', 'g') = $3)
-               OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 10) = RIGHT($3, 10))
+               OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $3)
+               OR (NULLIF($3, '') IS NOT NULL AND LENGTH($3) >= 7 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = RIGHT($3, 10))
             LIMIT 1
           `, [clean, raw, digits]);
           if (legacyUsersRes.rows[0]) {
@@ -2053,6 +2061,118 @@ export const dbRepo = {
 
   async getAccountById(id: string): Promise<UserAccount | null> {
     return this.getAccountByIdentifier(id);
+  },
+
+  async lookupCredentialByIdentifier(identifier: string): Promise<{
+    id: string;
+    name: string;
+    email: string;
+    phone: string;
+    passwordHash: string | null;
+    role: string;
+    status: string;
+    referralCode: string | null;
+    masterId: string | null;
+    masterName: string | null;
+    brokerId: string | null;
+    brokerName: string | null;
+    subBrokerId: string | null;
+    subBrokerName: string | null;
+    initialBalance: number;
+    commissionShare: number | null;
+    tenantId: string | null;
+  } | null> {
+    if (!pgPool || !isPostgresReady || !identifier) return null;
+    const raw = identifier.trim();
+    const clean = raw.toLowerCase();
+    const digits = clean.replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : (digits.length >= 7 ? digits : '');
+
+    try {
+      const [acctRes, usrRes, clientRes] = await Promise.all([
+        pgPool.query(`
+          SELECT id, user_id, name, email, phone, password_hash, role, status, referral_code,
+                 master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name,
+                 commission_share, tenant_id
+          FROM user_panel_accounts
+          WHERE LOWER(email) = $1
+             OR LOWER(id) = $1
+             OR LOWER(COALESCE(user_id, '')) = $1
+             OR LOWER(COALESCE(referral_code, '')) = $1
+             OR phone = $2
+             OR ($3 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $3)
+          LIMIT 1
+        `, [clean, raw, last10]).catch(() => ({ rows: [] as any[] })),
+        pgPool.query(`
+          SELECT id, name, email, phone, password_hash, role, status, referral_code,
+                 master_id, broker_id, sub_broker_id, commission_share, tenant_id
+          FROM user_panel_users
+          WHERE LOWER(email) = $1
+             OR LOWER(id) = $1
+             OR LOWER(COALESCE(referral_code, '')) = $1
+             OR phone = $2
+             OR ($3 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $3)
+          LIMIT 1
+        `, [clean, raw, last10]).catch(() => ({ rows: [] as any[] })),
+        pgPool.query(`
+          SELECT id, user_id, client_code, name, email, phone, password_hash, status, referral_code,
+                 master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name,
+                 ledger_balance, commission_share, tenant_id
+          FROM user_panel_clients
+          WHERE LOWER(email) = $1
+             OR LOWER(id) = $1
+             OR LOWER(COALESCE(user_id, '')) = $1
+             OR LOWER(COALESCE(client_code, '')) = $1
+             OR LOWER(COALESCE(referral_code, '')) = $1
+             OR phone = $2
+             OR ($3 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $3)
+          LIMIT 1
+        `, [clean, raw, last10]).catch(() => ({ rows: [] as any[] })),
+      ]);
+
+      const a = acctRes.rows[0];
+      const u = usrRes.rows[0];
+      const c = clientRes.rows[0];
+      if (!a && !u && !c) return null;
+
+      // Also cross-lookup client row by matched email/id if primary hit came from account/users
+      let clientRow = c;
+      if (!clientRow && (a?.email || u?.email)) {
+        const lookupEmail = String(a?.email || u?.email).trim().toLowerCase();
+        const c2 = await pgPool.query(
+          `SELECT id, ledger_balance, master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, password_hash, referral_code
+           FROM user_panel_clients WHERE LOWER(email) = $1 OR id = $2 LIMIT 1`,
+          [lookupEmail, a?.id || u?.id || '']
+        ).catch(() => ({ rows: [] as any[] }));
+        clientRow = c2.rows[0] || null;
+      }
+
+      const base = a || u || clientRow;
+      return {
+        id: base.id,
+        name: a?.name || u?.name || clientRow?.name || '',
+        email: String(a?.email || u?.email || clientRow?.email || '').trim().toLowerCase(),
+        phone: String(a?.phone || u?.phone || clientRow?.phone || ''),
+        passwordHash: a?.password_hash || u?.password_hash || clientRow?.password_hash || null,
+        role: String(a?.role || u?.role || (clientRow ? 'trader_client' : 'trader_client')),
+        status: String(a?.status || u?.status || clientRow?.status || 'ACTIVE').toUpperCase(),
+        referralCode: a?.referral_code || u?.referral_code || clientRow?.referral_code || null,
+        masterId: a?.master_id || u?.master_id || clientRow?.master_id || null,
+        masterName: a?.master_name || clientRow?.master_name || null,
+        brokerId: a?.broker_id || u?.broker_id || clientRow?.broker_id || null,
+        brokerName: a?.broker_name || clientRow?.broker_name || null,
+        subBrokerId: a?.sub_broker_id || u?.sub_broker_id || clientRow?.sub_broker_id || null,
+        subBrokerName: a?.sub_broker_name || clientRow?.sub_broker_name || null,
+        initialBalance: clientRow ? parseCleanNumber(clientRow.ledger_balance || 0) : 0,
+        commissionShare: (a?.commission_share ?? u?.commission_share ?? clientRow?.commission_share) !== null && (a?.commission_share ?? u?.commission_share ?? clientRow?.commission_share) !== undefined
+          ? Number(a?.commission_share ?? u?.commission_share ?? clientRow?.commission_share)
+          : null,
+        tenantId: base.tenant_id || 'TNT-001',
+      };
+    } catch (err: any) {
+      console.warn('[Database dbRepo.lookupCredentialByIdentifier] notice:', err.message);
+      return null;
+    }
   },
 
   async getAllAccounts(): Promise<UserAccount[]> {

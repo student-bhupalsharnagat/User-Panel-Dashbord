@@ -1505,7 +1505,7 @@ export class TradingPlatformClient extends EventEmitter {
     const path = '/api/internal/v1/hierarchy/sync';
     const payload = { ...normalizedNode, node: normalizedNode };
     const bodyStr = JSON.stringify(payload);
-    const targets = Array.from(new Set([this.baseUrl, this.adminPanelUrl].filter(Boolean)));
+    const targets = Array.from(new Set([this.getResolvedBaseUrl(), this.getResolvedAdminUrl()].filter(Boolean)));
     const candidateSecrets = [
       process.env.INTERNAL_API_SECRET,
       process.env.INTERNAL_COMMUNICATION_SECRET,
@@ -1516,14 +1516,16 @@ export class TradingPlatformClient extends EventEmitter {
     ].filter(Boolean) as string[];
     const secret = candidateSecrets[0] || 'vertex-internal-s2s-secret';
 
+    const retryDelays = [1000, 3000, 6000];
     const results = await Promise.allSettled(
       targets.map(async (targetUrl) => {
-        const timestamp = Date.now().toString();
-        const canonical = `${timestamp}.POST.${path}.${bodyStr}`;
-        const signature = crypto.createHmac('sha256', secret).update(canonical).digest('hex');
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-        try {
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          const timestamp = Date.now().toString();
+          const canonical = `${timestamp}.POST.${path}.${bodyStr}`;
+          const signature = crypto.createHmac('sha256', secret).update(canonical).digest('hex');
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          try {
           const res = await fetch(`${targetUrl}${path}`, {
             method: 'POST',
             headers: {
@@ -1549,9 +1551,14 @@ export class TradingPlatformClient extends EventEmitter {
         } catch (err: any) {
           console.error(`[TradingPlatformClient syncHierarchyNode] Error posting to ${targetUrl}${path}:`, err?.message || err);
           return { target: targetUrl, ok: false, status: 500, error: err?.message || String(err) };
-        } finally {
-          clearTimeout(timer);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (attempt < 3) {
+            await new Promise(resolve => setTimeout(resolve, retryDelays[attempt] ?? 6000));
+          }
         }
+        return { target: targetUrl, ok: false, status: 503, error: 'Retries exhausted' };
       })
     );
 

@@ -419,6 +419,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Direct signup handler
   const register = async (formData: any) => {
     const res = await api.register(formData);
+    if (res.redirectToTradingPlatform) {
+      showToast(res.message || 'Account created! Please login via the Trading Platform.', 'success');
+      return res;
+    }
     setCurrentUser(res.user);
     if (res.tenant) setTenantBranding(res.tenant);
     if (typeof window !== 'undefined' && window.localStorage) {
